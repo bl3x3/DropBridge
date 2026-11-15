@@ -130,9 +130,32 @@ if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE while stagi
 $driverSource = Join-Path $root 'packaging\driver'
 if (Test-Path (Join-Path $driverSource 'airbridge-winusb.cat')) {
     New-Item -ItemType Directory -Force (Join-Path $stage 'setup\driver') | Out-Null
-    Copy-Item (Join-Path $driverSource 'airbridge-winusb.inf') (Join-Path $stage 'setup\driver') -Force
     Copy-Item (Join-Path $driverSource 'airbridge-winusb.cat') (Join-Path $stage 'setup\driver') -Force
     Copy-Item (Join-Path $driverSource 'dropbridge-driver.cer') (Join-Path $stage 'setup\driver') -Force
+
+    # The catalog holds the hash of the INF's exact bytes (signed over LF). A
+    # working copy checked out before the .gitattributes "-text" rule keeps its
+    # CRLF INF (git does not re-convert existing files), and pnputil then rejects
+    # the package: "The hash for the file is not present in the specified
+    # catalog file". Ship bytes that match the catalog, or refuse to package.
+    $catHex = [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $driverSource 'airbridge-winusb.cat')))
+    $infBytes = [IO.File]::ReadAllBytes((Join-Path $driverSource 'airbridge-winusb.inf'))
+    $candidates = @(, $infBytes)
+    if ($infBytes -contains 13) { $candidates += , [byte[]]@($infBytes | Where-Object { $_ -ne 13 }) }
+    $matched = $null
+    foreach ($candidate in $candidates) {
+        foreach ($algorithm in 'SHA1', 'SHA256') {
+            $hasher = [Security.Cryptography.HashAlgorithm]::Create($algorithm)
+            $hex = [BitConverter]::ToString($hasher.ComputeHash([byte[]]$candidate))
+            $hasher.Dispose()
+            if ($catHex.Contains($hex)) { $matched = [byte[]]$candidate; break }
+        }
+        if ($matched) { break }
+    }
+    if (-not $matched) {
+        throw 'packaging\driver\airbridge-winusb.inf does not match airbridge-winusb.cat (re-run tools\Build-DriverPackage.ps1 or re-checkout the INF)'
+    }
+    [IO.File]::WriteAllBytes((Join-Path $stage 'setup\driver\airbridge-winusb.inf'), $matched)
 }
 
 $commit = (& git rev-parse --short HEAD 2>$null)

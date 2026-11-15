@@ -126,8 +126,12 @@ if (-not [ShortcutAumid]::Set($startMenu, $appId)) {
 }
 
 # Verify what is actually on disk, not what the API claimed.
+# The UTF-16 string can start at an odd byte offset (it depends on the length
+# of the target path stored earlier in the .lnk), so decode from both offsets.
 $bytes = [IO.File]::ReadAllBytes($startMenu)
-if (-not ([Text.Encoding]::Unicode.GetString($bytes)).Contains($appId)) {
+$even = [Text.Encoding]::Unicode.GetString($bytes)
+$odd = if ($bytes.Length -gt 1) { [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) } else { '' }
+if (-not ($even.Contains($appId) -or $odd.Contains($appId))) {
     Write-Error 'shortcut does not carry the AppUserModelID'
     exit 1
 }

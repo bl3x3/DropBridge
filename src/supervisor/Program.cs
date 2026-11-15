@@ -180,6 +180,7 @@ internal sealed class Child
     private readonly Action<string> _lineSeen;
     private Process _process;
     private long _lastOutputTicks = DateTime.UtcNow.Ticks;
+    private volatile bool _sawOutput;
 
     /// <summary>
     /// When this child last printed anything. The radio prints a stats line every
@@ -259,6 +260,7 @@ internal sealed class Child
     {
         if (line == null) return;
         Interlocked.Exchange(ref _lastOutputTicks, DateTime.UtcNow.Ticks);
+        _sawOutput = true;
         _log.Write(Name, line);
         if (_lineSeen != null) _lineSeen(line);
         if (_needle != null && line.IndexOf(_needle, StringComparison.Ordinal) >= 0)
@@ -287,16 +289,38 @@ internal sealed class Child
         }
     }
 
+    /// <summary>Silence that means the child is stuck before its first line.</summary>
+    public const string SilentStartMarker = "printed nothing";
+
     public bool WaitReady(int timeoutMilliseconds, out string error)
+    {
+        return WaitReady(timeoutMilliseconds, 0, out error);
+    }
+
+    /// <param name="firstOutputMilliseconds">
+    /// When non-zero, give up early if the child has not printed a single line by
+    /// then. The radio logs "FW ready" (or the boot-retry error) within a second of
+    /// starting; a radio that says nothing for 30 s is stuck in a USB call and
+    /// would otherwise hold the start for the full 300 s.
+    /// </param>
+    public bool WaitReady(int timeoutMilliseconds, int firstOutputMilliseconds, out string error)
     {
         error = null;
         // Poll instead of one long wait: a child that dies (or that StopAll
         // kills during an exit) never prints its ready line, and waiting the
         // full timeout for it held the start for up to 300 s.
-        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
+        DateTime started = DateTime.UtcNow;
+        DateTime deadline = started.AddMilliseconds(timeoutMilliseconds);
         while (!Ready.Wait(500))
         {
             if (HasExited || DateTime.UtcNow >= deadline) break;
+            if (firstOutputMilliseconds > 0 && !_sawOutput &&
+                (DateTime.UtcNow - started).TotalMilliseconds >= firstOutputMilliseconds)
+            {
+                error = Name + " " + SilentStartMarker + " for " + (firstOutputMilliseconds / 1000) +
+                        " s after starting (USB stuck?)";
+                return false;
+            }
         }
         if (Ready.IsSet) return true;
         error = HasExited
@@ -729,7 +753,61 @@ internal sealed class Supervisor
             " --outdir " + QuoteArgument(ReceivedDirectory) +
             " --keys " + QuoteArgument(Path.Combine(_data, "keys")) + " --trace",
             new Dictionary<string, string> { { "PYTHONUNBUFFERED", "1" } },
-            _root, "receiving as", _log);
+            _root, "receiving as", _log, OnReceiverLine);
+    }
+
+    /* Q51 workaround. After a finished upload the phone keeps the AWDL link up
+     * but stops sending us data frames, so it no longer lists this PC until the
+     * chain is restarted (which also gives awdld a fresh random address that
+     * the phone treats as a new device). The receiver's access-log lines tell
+     * the tray when a transfer ended and whether another one is under way. */
+    private long _transferEndTicks;
+    private long _transferActivityTicks;
+    private int _uploading;
+
+    public DateTime TransferEndUtc
+    {
+        get { return new DateTime(Interlocked.Read(ref _transferEndTicks), DateTimeKind.Utc); }
+    }
+
+    public DateTime TransferActivityUtc
+    {
+        get { return new DateTime(Interlocked.Read(ref _transferActivityTicks), DateTimeKind.Utc); }
+    }
+
+    /// <summary>An upload body is being received (bounded so a lost end line cannot pin it).</summary>
+    public bool Uploading
+    {
+        get
+        {
+            return Thread.VolatileRead(ref _uploading) != 0 &&
+                   (DateTime.UtcNow - TransferActivityUtc).TotalMinutes < 10;
+        }
+    }
+
+    private void OnReceiverLine(string line)
+    {
+        long now = DateTime.UtcNow.Ticks;
+        // Access-log form: 127.0.0.1 "POST /Upload HTTP/1.1" 200 -  (any status ends it)
+        if (line.IndexOf("\"POST /Upload ", StringComparison.Ordinal) >= 0)
+        {
+            Interlocked.Exchange(ref _uploading, 0);
+            Interlocked.Exchange(ref _transferActivityTicks, now);
+            Interlocked.Exchange(ref _transferEndTicks, now);
+            return;
+        }
+        if (line.IndexOf("sender announces", StringComparison.Ordinal) >= 0)
+        {
+            Interlocked.Exchange(ref _uploading, 1);
+            Interlocked.Exchange(ref _transferActivityTicks, now);
+            return;
+        }
+        if (line.IndexOf("connection from", StringComparison.Ordinal) >= 0 ||
+            line.IndexOf("\"POST /Ask ", StringComparison.Ordinal) >= 0 ||
+            line.IndexOf("\"POST /Discover ", StringComparison.Ordinal) >= 0)
+        {
+            Interlocked.Exchange(ref _transferActivityTicks, now);
+        }
     }
 
     public List<string> DeadNames()
@@ -1024,13 +1102,17 @@ internal sealed class Supervisor
                 }
             }
             int childTimeout = child == awdld ? Math.Max(timeout, 90000) : timeout;
+            int firstOutput = 0;
             if (child == radio)
             {
                 // A firmware boot failure retries for ~80 s before the next
                 // attempt; 180 s ran out mid-retry once.
                 childTimeout = Math.Max(childTimeout, 300000);
+                // ...but that retry path logs within seconds. Total silence is
+                // a radio stuck before its first USB transfer completes.
+                firstOutput = 30000;
             }
-            if (!child.WaitReady(childTimeout, out error))
+            if (!child.WaitReady(childTimeout, firstOutput, out error))
             {
                 StopAll();
                 return false;
@@ -1459,6 +1541,16 @@ internal sealed class TrayApp : ApplicationContext
     private bool _masterWarned;
     private int _starting;
     private readonly object _startGate = new object();
+    // Set by a user-requested start that arrives while an automatic retry is
+    // sleeping off its backoff, so the retry runs now instead of up to 30 s later.
+    private readonly ManualResetEvent _skipBackoff = new ManualResetEvent(false);
+    // Q51 workaround: when the running chain became ready (UI thread only); an
+    // upload that ended after this has not been followed by a refresh yet.
+    private DateTime _chainReadyUtc = DateTime.MinValue;
+    private const int RefreshQuietSeconds = 10;
+    private ToolStripMenuItem _refreshItem;
+    // Consecutive starts where the radio said nothing at all (stuck USB).
+    private int _silentStarts;
     private volatile bool _exiting;
     // Beacon restart backoff: a script that dies at once (no BLE adapter) must
     // not respawn powershell.exe on every 5 s tick forever.
@@ -1503,6 +1595,7 @@ internal sealed class TrayApp : ApplicationContext
             delegate { OpenFolder(_supervisor.LogDirectory); }));
         menu.Items.Add(new ToolStripMenuItem("复制诊断信息", null,
             delegate { CopyDiagnostics(); }));
+        RepairMovedAutostart();
         _autostart = new ToolStripMenuItem("开机自启", null,
             delegate { ToggleAutostart(); }) { Checked = AutostartEnabled() };
         menu.Items.Add(_autostart);
@@ -1520,6 +1613,13 @@ internal sealed class TrayApp : ApplicationContext
         _stillCopyItem = new ToolStripMenuItem("为实况图生成单图副本", null,
             delegate { ToggleStillCopy(); }) { Checked = _prefs.StillCopy, ToolTipText = "收到实况照片（HEIC/实况 JPG + MOV）时，在同目录生成一份 -still.jpg 静图，Windows 上直接可看" };
         menu.Items.Add(_stillCopyItem);
+        _refreshItem = new ToolStripMenuItem("传完自动刷新连接", null,
+            delegate { ToggleRefreshAfterTransfer(); })
+        {
+            Checked = _prefs.RefreshAfterTransfer,
+            ToolTipText = "每次收完文件约 10 秒后自动重启后端（约 45 秒），解决手机传一次后就看不到本机的问题",
+        };
+        menu.Items.Add(_refreshItem);
         menu.Items.Add(new ToolStripMenuItem("重新启动后端", null, delegate { StartBackends(); }));
         menu.Items.Add(new ToolStripMenuItem("重置链路", null, delegate
         {
@@ -1571,7 +1671,7 @@ internal sealed class TrayApp : ApplicationContext
         StartBeacon();
 
         _watchdog = new System.Windows.Forms.Timer { Interval = 5000 };
-        _watchdog.Tick += delegate { CheckSilence(); CheckChildren(); CheckBeacon(); };
+        _watchdog.Tick += delegate { CheckSilence(); CheckChildren(); CheckBeacon(); CheckRefreshAfterTransfer(); };
         _watchdog.Start();
 
         if (autoExitSeconds > 0)
@@ -2179,6 +2279,38 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    private void ToggleRefreshAfterTransfer()
+    {
+        _prefs.SetRefreshAfterTransfer(!_prefs.RefreshAfterTransfer);
+        if (_refreshItem != null) _refreshItem.Checked = _prefs.RefreshAfterTransfer;
+        LogLine("refresh after transfer " + (_prefs.RefreshAfterTransfer ? "on" : "off"));
+        _icon.ShowBalloonTip(3000, _icon.Text,
+            _prefs.RefreshAfterTransfer
+                ? "已开启：每次收完文件会自动刷新连接（约 45 秒）"
+                : "已关闭：传完后如果手机看不到本机，请手动点「重新启动后端」",
+            ToolTipIcon.Info);
+    }
+
+    /* Q51 workaround: the phone stops finding us after a finished upload and only
+     * a full restart brings it back. Once an upload has ended and the receiver
+     * has been quiet for RefreshQuietSeconds (a follow-up batch postpones it),
+     * restart the chain the same way the tray menu's 重新启动后端 does. */
+    private void CheckRefreshAfterTransfer()
+    {
+        if (!_prefs.RefreshAfterTransfer || _exiting) return;
+        if (!_supervisor.Running || _gaveUp || ChangeInProgress) return;
+        DateTime ended = _supervisor.TransferEndUtc;
+        if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
+        if (_supervisor.Uploading) return;
+        DateTime last = _supervisor.TransferActivityUtc;
+        if (last < ended) last = ended;
+        if ((DateTime.UtcNow - last).TotalSeconds < RefreshQuietSeconds) return;
+        _supervisor.Log("transfer finished; refreshing the link so the phone can find this PC again (Q51)");
+        _icon.ShowBalloonTip(4000, _icon.Text,
+            "传输完成，正在刷新连接（约 45 秒），之后可以继续发送。", ToolTipIcon.Info);
+        RequestStart(false);
+    }
+
     /* Q64: toggles the automatic still copy for Live Photos / HEIC files. */
     private void ToggleStillCopy()
     {
@@ -2460,7 +2592,21 @@ internal sealed class TrayApp : ApplicationContext
     private void RequestStart(bool automatic)
     {
         if (_exiting) return;
-        if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0) return;
+        if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0)
+        {
+            // Dropping a user-requested start here lost the restart after the
+            // first-run driver install: an automatic retry was asleep in its
+            // 30 s backoff, so "驱动已就绪，正在重新启动后端…" did nothing.
+            // Wake that retry instead; it starts the chain right away.
+            if (!automatic)
+            {
+                _failures = 0;
+                _receiverRestarts = 0;
+                _skipBackoff.Set();
+            }
+            return;
+        }
+        _skipBackoff.Reset();
         if (!automatic)
         {
             // A start the user asked for gets a fresh automatic-restart budget.
@@ -2488,7 +2634,7 @@ internal sealed class TrayApp : ApplicationContext
                     });
                     return;
                 }
-                if (delay > 0) Thread.Sleep(delay * 1000);
+                if (delay > 0) _skipBackoff.WaitOne(delay * 1000);
                 if (_exiting) return;
                 lock (_startGate)
                 {
@@ -2516,7 +2662,9 @@ internal sealed class TrayApp : ApplicationContext
                 {
                     _reportedExit = false;
                     _gaveUp = false;
+                    _silentStarts = 0;
                     _lastStartedUtc = DateTime.UtcNow;
+                    _chainReadyUtc = _lastStartedUtc;
                     _status.Text = "状态：运行中（" + _supervisor.BandText + "）";
                     if (automatic)
                     {
@@ -2537,8 +2685,21 @@ internal sealed class TrayApp : ApplicationContext
                     _supervisor.LastError = error;
                     _supervisor.Log("start failed: " + error);
                     _status.Text = "状态：启动失败，稍后自动重试";
-                    _icon.ShowBalloonTip(8000, "DropBridge 启动失败", error,
-                        ToolTipIcon.Error);
+                    if (error.IndexOf(Child.SilentStartMarker, StringComparison.Ordinal) >= 0 &&
+                        ++_silentStarts >= 2)
+                    {
+                        // Twice in a row the radio never got past its first USB
+                        // call: only a replug has cleared that so far.
+                        _status.Text = "状态：网卡没响应，请拔插";
+                        _icon.ShowBalloonTip(10000, "DropBridge 启动失败",
+                            "网卡没有响应。请把网卡拔下来、重新插上，程序会自动重试。",
+                            ToolTipIcon.Error);
+                    }
+                    else
+                    {
+                        _icon.ShowBalloonTip(8000, "DropBridge 启动失败", error,
+                            ToolTipIcon.Error);
+                    }
                     // The radio sometimes fails several firmware boots
                     // in a row; retry with the usual backoff instead of
                     // waiting for the user to click 重新启动.
@@ -2838,6 +2999,33 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// The package folder was moved: the Run value still names the old exe, so
+    /// nothing starts at login, and the autostart-offered marker (copied along
+    /// with data\) keeps OfferAutostartOnce from writing it again. Follow the
+    /// move. A value naming an exe that still exists belongs to another live
+    /// copy and is left alone.
+    /// </summary>
+    private static void RepairMovedAutostart()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                       @"Software\Microsoft\Windows\CurrentVersion\Run", true))
+            {
+                if (key == null) return;
+                string current = key.GetValue("DropBridge") as string;
+                string wanted = AutostartValue();
+                if (string.IsNullOrEmpty(current) || current == wanted) return;
+                if (File.Exists(current.Trim().Trim('"'))) return;
+                key.SetValue("DropBridge", wanted);
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     private static void SetAutostart(bool enabled)
     {
         using (RegistryKey key = Registry.CurrentUser.CreateSubKey(
@@ -2904,14 +3092,18 @@ internal sealed class Settings
     public bool StillCopy { get; private set; }
     // Q65: where received files land; empty means <data>\received.
     public string ReceivedFolder { get; private set; }
+    // Q51 workaround: restart the chain shortly after each finished upload.
+    public bool RefreshAfterTransfer { get; private set; }
 
-    private Settings(string path, string deviceName, bool beacon, bool stillCopy, string receivedFolder)
+    private Settings(string path, string deviceName, bool beacon, bool stillCopy, string receivedFolder,
+                     bool refreshAfterTransfer)
     {
         _path = path;
         DeviceName = deviceName;
         Beacon = beacon;
         StillCopy = stillCopy;
         ReceivedFolder = receivedFolder;
+        RefreshAfterTransfer = refreshAfterTransfer;
     }
 
     public static Settings Load(string dataDirectory)
@@ -2921,6 +3113,7 @@ internal sealed class Settings
         bool beacon = true;
         bool stillCopy = true;
         string receivedFolder = "";
+        bool refreshAfterTransfer = true;
         try
         {
             if (File.Exists(path))
@@ -2953,6 +3146,11 @@ internal sealed class Settings
                         // An unusable path in a hand-edited file falls back to the default.
                         receivedFolder = CleanFolder(value) ?? "";
                     }
+                    else if (key.Equals("refreshAfterTransfer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool on;
+                        if (bool.TryParse(value, out on)) refreshAfterTransfer = on;
+                    }
                 }
             }
             else if (File.Exists(Path.Combine(dataDirectory, "beacon-off")))
@@ -2964,7 +3162,13 @@ internal sealed class Settings
         catch (Exception)
         {
         }
-        return new Settings(path, deviceName, beacon, stillCopy, receivedFolder);
+        return new Settings(path, deviceName, beacon, stillCopy, receivedFolder, refreshAfterTransfer);
+    }
+
+    public void SetRefreshAfterTransfer(bool enabled)
+    {
+        RefreshAfterTransfer = enabled;
+        Save();
     }
 
     public void SetDeviceName(string name)
@@ -3025,10 +3229,12 @@ internal sealed class Settings
                 text.AppendLine("# beacon: 是否周期性发蓝牙 beacon 帮 iPhone 发现本机");
                 text.AppendLine("# stillCopy: 收到的实况图/HEIC 是否自动生成一份单图 JPG 副本");
                 text.AppendLine("# receivedFolder: 接收文件保存到哪个目录（留空 = 包内 data\\received）");
+                text.AppendLine("# refreshAfterTransfer: 每次传完后自动刷新连接，避免手机传一次后就看不到本机");
                 text.AppendLine("deviceName=" + DeviceName);
                 text.AppendLine("beacon=" + (Beacon ? "true" : "false"));
                 text.AppendLine("stillCopy=" + (StillCopy ? "true" : "false"));
                 text.AppendLine("receivedFolder=" + ReceivedFolder);
+                text.AppendLine("refreshAfterTransfer=" + (RefreshAfterTransfer ? "true" : "false"));
                 File.WriteAllText(_path, text.ToString(), new UTF8Encoding(false));
             }
             catch (Exception)

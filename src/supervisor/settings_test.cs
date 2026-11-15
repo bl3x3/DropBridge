@@ -45,6 +45,15 @@ internal static class SettingsTest
             Check(ref failures, Settings.CleanFolder(null) == null, "null folder rejected");
             Check(ref failures, Settings.CleanFolder("   ") == "", "blank folder means default");
 
+            // Q51 workaround: refresh after a transfer defaults to on and is remembered,
+            // without disturbing the other keys in the same file.
+            Check(ref failures, Settings.Load(root).RefreshAfterTransfer, "refreshAfterTransfer defaults to on");
+            again.SetRefreshAfterTransfer(false);
+            Settings refreshed = Settings.Load(root);
+            Check(ref failures, !refreshed.RefreshAfterTransfer, "refreshAfterTransfer=off persists");
+            Check(ref failures, refreshed.ReceivedFolder == custom && !refreshed.StillCopy,
+                "other settings survive the refresh switch");
+
             Check(ref failures, Settings.CleanName("DropBridge") == "DropBridge", "plain name accepted");
             Check(ref failures, Settings.CleanName("  小林 的电脑  ") == "小林 的电脑", "trimmed");
             Check(ref failures, Settings.CleanName("") == null, "empty rejected");
