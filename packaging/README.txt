@@ -97,6 +97,12 @@ DropBridge —— iPhone 隔空投送接收端（Windows，托盘常驻）
     「重新启动后端」。日志在 data\logs\<会话>\awdld.log，
     里面应该能看到 peers 1。
   - 托盘提示「网卡没响应，请拔插」：拔下网卡再插回，然后点「重新启动后端」。
+  - 开机后提示「端口被占用」：装了 Hyper-V / WSL / Docker 的电脑，Windows 每次开机
+    会随机保留一批端口，可能正好占到 49876–49877。按弹窗点「是」并确认管理员权限，
+    程序会把这两个端口永久留给 DropBridge（记录在 data\logs\port-reserve.txt）。
+    手动做法（管理员终端）：net stop winnat，
+    netsh int ipv4 add excludedportrange protocol=tcp startport=49876 numberofports=2，
+    net start winnat。
   - 状态显示「多次失败，已停止」：用「复制诊断信息」或「打开日志」看原因，
     再手动点「重新启动后端」。
   - 想用控制台方式调试：tools\Start-Chain.ps1。它默认只打印将要执行的命令

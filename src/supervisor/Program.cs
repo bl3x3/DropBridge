@@ -914,8 +914,16 @@ internal sealed class Supervisor
                 listener.Start();
                 listener.Stop();
             }
-            catch (System.Net.Sockets.SocketException)
+            catch (System.Net.Sockets.SocketException problem)
             {
+                // Nothing listens on a port WinNAT has reserved; bind just gets
+                // WSAEACCES. Retrying never helps, reserving the ports does.
+                if (problem.SocketErrorCode == System.Net.Sockets.SocketError.AccessDenied &&
+                    PortReservation.Covers(port))
+                {
+                    return "port " + port + " is " + PortReservation.ReservedMarker +
+                           " (Hyper-V/WSL/Docker WinNAT)";
+                }
                 return "port " + port + " is already in use (another DropBridge instance?)";
             }
         }
@@ -1279,7 +1287,7 @@ internal static class RadioBinding
         return bound ? 0 : 1;
     }
 
-    private static int Run(string exe, string arguments, string logPath)
+    internal static int Run(string exe, string arguments, string logPath)
     {
         try
         {
@@ -1328,7 +1336,7 @@ internal static class RadioBinding
         }
     }
 
-    private static void Log(string logPath, string message)
+    internal static void Log(string logPath, string message)
     {
         try
         {
@@ -1341,6 +1349,75 @@ internal static class RadioBinding
         catch
         {
         }
+    }
+}
+
+/* Windows reserves "excluded port ranges" inside the dynamic range (49152+) at
+ * every boot: WinNAT/HNS (Hyper-V, WSL 2, Docker, Windows Sandbox) takes random
+ * blocks of 100 ports, and a reserved port refuses bind() with WSAEACCES although
+ * nothing listens on it. The radio (49876) and the awdld <-> awdl_netd IPC
+ * (49877) are compiled into the backends inside that range, so on some boots the
+ * chain cannot start at all. A persistent administered exclusion keeps WinNAT
+ * away from the two ports while ordinary programs can still bind them (checked
+ * on the user's machine: a port in an administered range binds, one in a WinNAT
+ * range fails with AccessDenied). */
+internal static class PortReservation
+{
+    public const int FirstPort = 49876;
+    public const int PortCount = 2;
+    public const string ReservedMarker = "reserved by Windows";
+
+    public static bool Covers(int port)
+    {
+        return port >= FirstPort && port < FirstPort + PortCount;
+    }
+
+    /// <summary>
+    /// Add the administered exclusion, elevating once if needed. If WinNAT holds
+    /// the ports right now the add fails, so WinNAT is stopped for the add and
+    /// started again (WSL/Docker networking drops for a few seconds).
+    /// Returns 0 on success, 2 when elevation was refused, 1 otherwise.
+    /// </summary>
+    internal static int Reserve(string logPath)
+    {
+        if (!RadioBinding.IsAdmin())
+        {
+            try
+            {
+                var start = new ProcessStartInfo(Application.ExecutablePath)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    Arguments = "--reserve-ports --log " + Supervisor.QuoteArgument(logPath),
+                };
+                using (Process child = Process.Start(start))
+                {
+                    child.WaitForExit();
+                    RadioBinding.Log(logPath, "reserve: elevated helper exit " + child.ExitCode);
+                    return child.ExitCode;
+                }
+            }
+            catch (Exception error)
+            {
+                RadioBinding.Log(logPath, "reserve: elevation refused: " + error.Message);
+                return 2;
+            }
+        }
+
+        string add = "int ipv4 add excludedportrange protocol=tcp startport=" + FirstPort +
+                     " numberofports=" + PortCount + " store=persistent";
+        // Free right now (only reserved on some other boot): no need to touch WinNAT.
+        if (RadioBinding.Run("netsh.exe", add, logPath) == 0)
+        {
+            RadioBinding.Log(logPath, "reserve: done without restarting WinNAT");
+            return 0;
+        }
+        int stopped = RadioBinding.Run("net.exe", "stop winnat", logPath);
+        int code = RadioBinding.Run("netsh.exe", add, logPath);
+        if (stopped == 0) RadioBinding.Run("net.exe", "start winnat", logPath);
+        RadioBinding.Run("netsh.exe", "int ipv4 show excludedportrange protocol=tcp", logPath);
+        RadioBinding.Log(logPath, "reserve: " + (code == 0 ? "done" : "failed"));
+        return code == 0 ? 0 : 1;
     }
 }
 
@@ -2279,6 +2356,66 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    private bool _portPromptOpen;
+
+    private string PortLog
+    {
+        get { return Path.Combine(_supervisor.DataDirectory, "logs", "port-reserve.txt"); }
+    }
+
+    /* The backends' ports 49876-49877 are in a range WinNAT reserved at boot.
+     * Same shape as the first-run driver install: ask, one UAC, then start. */
+    private void OfferPortReservation()
+    {
+        if (_portPromptOpen || _exiting) return;
+        _portPromptOpen = true;
+        try
+        {
+            DialogResult answer = MessageBox.Show(
+                "Windows 这次开机把 DropBridge 要用的端口 49876–49877 保留给了 Hyper-V / WSL / Docker 的网络（WinNAT），后端因此启动不了。\n\n" +
+                "点「是」后 Windows 会弹一次管理员确认，把这两个端口永久留给 DropBridge，以后开机不会再出现。\n" +
+                "修复时可能会短暂重启 WinNAT 服务，WSL / Docker 的网络会断开几秒。",
+                "DropBridge 端口被占用", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (answer != DialogResult.Yes)
+            {
+                _icon.ShowBalloonTip(8000, _icon.Text,
+                    "后端没有启动：端口仍被 Windows 保留。想修复时点托盘菜单「重新启动后端」。",
+                    ToolTipIcon.Warning);
+                return;
+            }
+            int code;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                code = PortReservation.Reserve(PortLog);
+            }
+            finally
+            {
+                Cursor.Current = Cursors.Default;
+            }
+            LogLine("port reservation exit " + code);
+            if (code == 0)
+            {
+                _icon.ShowBalloonTip(5000, _icon.Text, "端口已留给 DropBridge，正在启动后端…", ToolTipIcon.Info);
+                RequestStart(false);
+            }
+            else if (code == 2)
+            {
+                MessageBox.Show("需要管理员权限才能保留端口。可以点托盘菜单「重新启动后端」再试一次。",
+                    "DropBridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                MessageBox.Show("端口保留没有完成，详见：\n" + PortLog,
+                    "DropBridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            _portPromptOpen = false;
+        }
+    }
+
     private void ToggleRefreshAfterTransfer()
     {
         _prefs.SetRefreshAfterTransfer(!_prefs.RefreshAfterTransfer);
@@ -2684,6 +2821,14 @@ internal sealed class TrayApp : ApplicationContext
                     if (string.IsNullOrEmpty(error)) error = "未知错误（详见日志）";
                     _supervisor.LastError = error;
                     _supervisor.Log("start failed: " + error);
+                    if (error.IndexOf(PortReservation.ReservedMarker, StringComparison.Ordinal) >= 0)
+                    {
+                        // The reservation lasts until WinNAT restarts or the next
+                        // boot, so no automatic retry: offer the one-time fix.
+                        _status.Text = "状态：端口被 Windows 保留，未启动";
+                        OfferPortReservation();
+                        return;
+                    }
                     _status.Text = "状态：启动失败，稍后自动重试";
                     if (error.IndexOf(Child.SilentStartMarker, StringComparison.Ordinal) >= 0 &&
                         ++_silentStarts >= 2)
@@ -3766,6 +3911,19 @@ internal static class Program
                             : installLog;
                         return RadioBinding.Install(resolved, quiet, log);
                     }
+                case "--reserve-ports":
+                    {
+                        string reserveLog = null;
+                        for (int extra = index + 1; extra < args.Length; extra++)
+                        {
+                            if (args[extra] == "--log" && extra + 1 < args.Length) reserveLog = args[++extra];
+                        }
+                        if (string.IsNullOrEmpty(reserveLog))
+                        {
+                            reserveLog = Path.Combine(ResolveRoot(null), "data", "logs", "port-reserve.txt");
+                        }
+                        return PortReservation.Reserve(reserveLog);
+                    }
                 case "--autostart-on":
                     autostart = 1;
                     break;
@@ -3802,6 +3960,7 @@ internal static class Program
             "--root", "--data", "--check", "--out", "--smoke", "--auto-exit",
             "--channel", "--width", "--chanseq", "--no-tcp-merge", "--allow-send",
             "--autostart-on", "--autostart-off", "--install-driver", "--streams",
+            "--reserve-ports",
         };
         if (args.Length > 0 && Array.IndexOf(knownSwitches, args[0]) < 0)
         {
