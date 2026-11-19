@@ -382,10 +382,10 @@ index 87868b0..2aad484 100644
  target_link_options(awdld PRIVATE -static -Wl,--wrap=log_log)
 diff --git a/awdl/win/host_if_ipc.c b/awdl/win/host_if_ipc.c
 new file mode 100644
-index 0000000..32c8a6c
+index 0000000..745db8c
 --- /dev/null
 +++ b/awdl/win/host_if_ipc.c
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,191 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/* IPC host backend for the user-space AWDL data plane PoC.
 + *
@@ -516,6 +516,13 @@ index 0000000..32c8a6c
 +
 +int host_if_read(struct host_if *host, uint8_t *packet) {
 +    if (!host) return 0;
++    /* The WSAEventSelect event is manual-reset and nothing else clears it.
++     * ev_win waits on it with WaitForMultipleObjects, so once FD_READ had fired
++     * it stayed signalled and awdld spun a whole core on recv() returning
++     * WSAEWOULDBLOCK. Clear it before draining: data that arrives after this
++     * point signals it again, because every recv() re-enables FD_READ. */
++    WSANETWORKEVENTS network_events;
++    WSAEnumNetworkEvents(host->sock, host->event, &network_events);
 +    for (;;) {
 +        if (host->header_got < 2) {
 +            int n = recv(host->sock, (char *) host->header + host->header_got,
