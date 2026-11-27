@@ -21,6 +21,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Management;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -1279,12 +1280,167 @@ internal static class RadioBinding
         code = Run("certutil.exe", "-addstore -f TrustedPublisher \"" + cer + "\"", logPath);
         if (code != 0) return 1;
         code = Run("pnputil.exe", "/add-driver \"" + inf + "\" /install", logPath);
-        if (code != 0) return 1;
+        // 259: staged, but a better-ranked driver kept the device. Windows
+        // Update's WHQL Realtek driver outranks this self-signed one, so
+        // pnputil alone can never take the interface back from it.
+        if (code != 0 && code != 259 && code != 3010) return 1;
 
-        service = Service();
-        bool bound = Bound(service);
+        service = WaitForService(TimeSpan.FromSeconds(5));
         Log(logPath, "install: after pnputil, MI_02 service=" + (service ?? "<absent>"));
+        if (service != null && !Bound(service))
+        {
+            bool reboot;
+            if (UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, HardwareId, inf, InstallFlagForce, out reboot))
+            {
+                Log(logPath, "install: forced WinUSB onto " + HardwareId + (reboot ? " (reboot requested)" : ""));
+            }
+            else
+            {
+                Log(logPath, "install: forced install failed, error " + Marshal.GetLastWin32Error());
+            }
+            service = WaitForService(TimeSpan.FromSeconds(10));
+            Log(logPath, "install: after forced install, MI_02 service=" + (service ?? "<absent>"));
+        }
+        bool bound = Bound(service);
+        if (bound)
+        {
+            RemoveCompetingPackages(logPath);
+            StartUpdateHider(logPath);
+        }
         return bound ? 0 : 1;
+    }
+
+    private const string HardwareId = @"USB\VID_0BDA&PID_C820&MI_02";
+    private const uint InstallFlagForce = 0x00000001;
+
+    [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool UpdateDriverForPlugAndPlayDevicesW(
+        IntPtr parent, string hardwareId, string fullInfPath, uint installFlags, out bool rebootRequired);
+
+    // The service shows up a moment after a driver change; poll until it is
+    // WinUSB or the time is up, and return whatever is there then.
+    private static string WaitForService(TimeSpan limit)
+    {
+        DateTime deadline = DateTime.UtcNow + limit;
+        string service = Service();
+        while (!Bound(service) && DateTime.UtcNow < deadline)
+        {
+            Thread.Sleep(500);
+            service = Service();
+        }
+        return service;
+    }
+
+    /* Other third-party packages in the driver store that claim MI_02 (in
+     * practice Windows Update's Realtek netrtwlanu.inf). While one is staged,
+     * plugging the card into another port picks it again, so remove it once
+     * WinUSB has the interface. No /force: pnputil refuses a package that is
+     * still in use, and Windows Update can always bring it back. */
+    private static void RemoveCompetingPackages(string logPath)
+    {
+        try
+        {
+            string infDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "INF");
+            foreach (string path in Directory.GetFiles(infDirectory, "oem*.inf"))
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                string text = Encoding.Unicode.GetString(bytes) + "\n" + Encoding.ASCII.GetString(bytes);
+                if (text.IndexOf(HardwareId, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (text.IndexOf("airbridge-winusb.cat", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                Run("pnputil.exe", "/delete-driver " + Path.GetFileName(path), logPath);
+            }
+        }
+        catch (Exception error)
+        {
+            Log(logPath, "install: driver store scan failed: " + error.Message);
+        }
+    }
+
+    // Hiding the Windows Update offer needs a full update search (up to a few
+    // minutes), so it runs in its own elevated process and the tray is not kept
+    // waiting. The child inherits this helper's elevation: no second UAC.
+    private static void StartUpdateHider(string logPath)
+    {
+        try
+        {
+            var start = new ProcessStartInfo(Application.ExecutablePath,
+                "--hide-driver-update --log " + Supervisor.QuoteArgument(logPath))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            Process.Start(start).Dispose();
+        }
+        catch (Exception error)
+        {
+            Log(logPath, "install: could not start the update hider: " + error.Message);
+        }
+    }
+
+    /* Hide Windows Update's driver offers for this card, as the "Show or hide
+     * updates" troubleshooter does. Otherwise the next driver scan installs the
+     * Realtek driver again and DropBridge stops seeing the card (it happened on
+     * 2026-11-24). Only updates whose hardware id names 0bda:c820 are touched. */
+    internal static int HideDriverUpdates(string logPath)
+    {
+        try
+        {
+            Type sessionType = Type.GetTypeFromProgID("Microsoft.Update.Session");
+            object session = Activator.CreateInstance(sessionType);
+            object searcher = Call(session, "CreateUpdateSearcher");
+            object result = Call(searcher, "Search", "IsInstalled=0 and Type='Driver'");
+            object updates = Get(result, "Updates");
+            int count = (int) Get(updates, "Count");
+            int hidden = 0;
+            for (int i = 0; i < count; i++)
+            {
+                object update = Get(updates, "Item", i);
+                string hardware;
+                try
+                {
+                    hardware = Get(update, "DriverHardwareID") as string;
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+                // MI_02 only: Windows Update also offers a Bluetooth driver for
+                // MI_00 of the same card, and that one is not ours to hide.
+                if (hardware == null || hardware.IndexOf("PID_C820&MI_02", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                string title = Get(update, "Title") as string;
+                if (!(bool) Get(update, "IsHidden"))
+                {
+                    update.GetType().InvokeMember("IsHidden", System.Reflection.BindingFlags.SetProperty,
+                        null, update, new object[] { true });
+                    hidden++;
+                }
+                Log(logPath, "update: hidden \"" + title + "\" (" + hardware + ")");
+            }
+            Log(logPath, "update: searched " + count + " driver offers, hid " + hidden);
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Exception inner = error;
+            while (inner is System.Reflection.TargetInvocationException && inner.InnerException != null)
+            {
+                inner = inner.InnerException;
+            }
+            Log(logPath, "update: hiding the Realtek driver offer failed: " + inner.GetType().Name + ": " + inner.Message);
+            return 1;
+        }
+    }
+
+    private static object Call(object target, string name, params object[] arguments)
+    {
+        return target.GetType().InvokeMember(name, System.Reflection.BindingFlags.InvokeMethod,
+            null, target, arguments);
+    }
+
+    private static object Get(object target, string name, params object[] arguments)
+    {
+        return target.GetType().InvokeMember(name, System.Reflection.BindingFlags.GetProperty,
+            null, target, arguments);
     }
 
     internal static int Run(string exe, string arguments, string logPath)
@@ -1923,6 +2079,9 @@ internal sealed class TrayApp : ApplicationContext
         // Those appeared as "收到文件：tmpXXXX (0 KB)" toasts. A dotless tmp*
         // name is always one; skip it before waiting on it.
         if (name.IndexOf('.') < 0 && name.StartsWith("tmp", StringComparison.OrdinalIgnoreCase)) return;
+        // Office lock files ("~$name.docx") show up when the received folder is
+        // one the user also works in, such as Downloads. AirDrop never makes them.
+        if (name.StartsWith("~$", StringComparison.Ordinal)) return;
         long size = WaitUntilWritten(fullPath, TimeSpan.FromMinutes(30));
         // Vanished while we waited (renamed temp, deleted) -> nothing to show.
         if (size < 0) return;
@@ -2661,15 +2820,42 @@ internal sealed class TrayApp : ApplicationContext
                 return;
             }
             if (RadioBinding.Bound(service)) return;
-
-            DialogResult answer = MessageBox.Show(
-                "首次使用需要一次性安装驱动（把网卡的 Wi-Fi 接口绑定到 WinUSB）。\n\n" +
-                "点「是」后 Windows 会弹出一次管理员确认，安装完成后会自动继续。\n" +
-                "如果不想现在做，可以从托盘菜单选「安装驱动（首次使用）」。",
-                "DropBridge 首次使用", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-            if (answer == DialogResult.Yes) InstallDriver();
+            OfferDriverRepair();
         };
         timer.Start();
+    }
+
+    private bool _driverPromptOpen;
+
+    /* MI_02 is present but not on WinUSB: on a first run, and again whenever
+     * Windows Update installs Realtek's own driver over ours. The startup check
+     * and a failed start can both get here, so only one dialog at a time. */
+    private void OfferDriverRepair()
+    {
+        if (_driverPromptOpen || _exiting) return;
+        _driverPromptOpen = true;
+        try
+        {
+            DialogResult answer = MessageBox.Show(
+                "网卡的 Wi-Fi 接口现在没有用 WinUSB 驱动（第一次使用，或者 Windows 更新把它换回了 Realtek 自己的驱动），DropBridge 因此找不到网卡。\n\n" +
+                "点「是」后 Windows 会弹一次管理员确认，把它换回 WinUSB，并让 Windows 更新以后不再自动换回去。完成后会自动启动。\n" +
+                "如果不想现在做，可以从托盘菜单选「安装驱动（首次使用）」。",
+                "DropBridge 需要安装驱动", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (answer == DialogResult.Yes)
+            {
+                InstallDriver();
+            }
+            else
+            {
+                _icon.ShowBalloonTip(8000, _icon.Text,
+                    "后端没有启动：网卡驱动还不对。想修复时点托盘菜单「安装驱动（首次使用）」。",
+                    ToolTipIcon.Warning);
+            }
+        }
+        finally
+        {
+            _driverPromptOpen = false;
+        }
     }
 
     private void InstallDriver()
@@ -2827,6 +3013,16 @@ internal sealed class TrayApp : ApplicationContext
                         // boot, so no automatic retry: offer the one-time fix.
                         _status.Text = "状态：端口被 Windows 保留，未启动";
                         OfferPortReservation();
+                        return;
+                    }
+                    string service = RadioBinding.Service();
+                    if (service != null && !RadioBinding.Bound(service))
+                    {
+                        // The card is there but on another driver (first run, or
+                        // Windows Update put Realtek's back): every retry would
+                        // fail the same way, so offer the fix instead.
+                        _status.Text = "状态：网卡驱动不对，未启动";
+                        OfferDriverRepair();
                         return;
                     }
                     _status.Text = "状态：启动失败，稍后自动重试";
@@ -3924,6 +4120,19 @@ internal static class Program
                         }
                         return PortReservation.Reserve(reserveLog);
                     }
+                case "--hide-driver-update":
+                    {
+                        string hideLog = null;
+                        for (int extra = index + 1; extra < args.Length; extra++)
+                        {
+                            if (args[extra] == "--log" && extra + 1 < args.Length) hideLog = args[++extra];
+                        }
+                        if (string.IsNullOrEmpty(hideLog))
+                        {
+                            hideLog = Path.Combine(ResolveRoot(null), "data", "logs", "driver-install.txt");
+                        }
+                        return RadioBinding.HideDriverUpdates(hideLog);
+                    }
                 case "--autostart-on":
                     autostart = 1;
                     break;
@@ -3960,7 +4169,7 @@ internal static class Program
             "--root", "--data", "--check", "--out", "--smoke", "--auto-exit",
             "--channel", "--width", "--chanseq", "--no-tcp-merge", "--allow-send",
             "--autostart-on", "--autostart-off", "--install-driver", "--streams",
-            "--reserve-ports",
+            "--reserve-ports", "--hide-driver-update",
         };
         if (args.Length > 0 && Array.IndexOf(knownSwitches, args[0]) < 0)
         {

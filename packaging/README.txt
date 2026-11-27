@@ -96,6 +96,10 @@ DropBridge —— iPhone 隔空投送接收端（Windows，托盘常驻）
   - 手机看不到 DropBridge：先确认托盘状态为就绪；还不行就点
     「重新启动后端」。日志在 data\logs\<会话>\awdld.log，
     里面应该能看到 peers 1。
+  - 弹出「需要安装驱动」或日志里有 no device 0bda:c820：Windows 更新有时会把网卡的 Wi-Fi
+    接口换回 Realtek 自己的驱动。按弹窗点「是」并确认管理员权限，程序会强制换回
+    WinUSB，删掉驱动库里的 Realtek 驱动包，并在 Windows 更新里隐藏这个驱动（只针对
+    MI_02，蓝牙不碰）。过程记在 data\logs\driver-install.txt。
   - 托盘提示「网卡没响应，请拔插」：拔下网卡再插回，然后点「重新启动后端」。
   - 开机后提示「端口被占用」：装了 Hyper-V / WSL / Docker 的电脑，Windows 每次开机
     会随机保留一批端口，可能正好占到 49876–49877。按弹窗点「是」并确认管理员权限，
