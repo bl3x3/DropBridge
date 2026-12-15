@@ -473,7 +473,7 @@ internal sealed class Supervisor
     public string LastError = "";
 
     public Supervisor(string root, string sessionStamp, bool prepareDirectories,
-                      int channel = 149, int width = 20, string dataDirectory = null,
+                      int channel = 149, int width = 40, string dataDirectory = null,
                       string channelSequence = "social", bool tcpMerge = true)
     {
         if (channelSequence != "social" && channelSequence != "fixed")
@@ -4306,7 +4306,7 @@ internal static class Program
         int autoExitSeconds = -1;
         int autostart = 0;
         int channel = 149;
-        int width = 20;
+        int width = 40;
         string channelSequence = "social";
         bool tcpMerge = true;
         bool allowSend = false;

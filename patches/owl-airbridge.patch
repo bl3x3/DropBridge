@@ -167,6 +167,86 @@ index 9c0d68e..f166c21 100644
  	return RX_OK;
  
  wire_error:
+diff --git a/src/schedule.c b/src/schedule.c
+index af757bb..560b24a 100644
+--- a/src/schedule.c
++++ b/src/schedule.c
+@@ -54,22 +54,56 @@ double awdl_can_send_in(const struct awdl_state *state, uint64_t now, int guard)
+ 		(_guard - (eaw - next_aw))) : 0);
+ }
+ 
++/* Whether both sides are on the master channel in some slot. */
++static bool awdl_meets_on_master(const struct awdl_state *state, uint64_t now, const struct awdl_peer *peer) {
++	int master = awdl_chan_num(state->channel.master, state->channel.enc);
++
++	for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++) {
++		uint64_t then = now + i * ieee80211_tu_to_usec(64);
++		int slot = awdl_sync_current_eaw(then, &state->sync) % AWDL_CHANSEQ_LENGTH;
++		if (awdl_chan_num(state->channel.sequence[slot], state->channel.enc) == master &&
++		    awdl_same_channel_as_peer(state, then, peer))
++			return true;
++	}
++	return false;
++}
++
++/* Whether the slot at `now` and the one at `then` are on one channel, which
++ * the peer is on in both. */
++static bool awdl_stays_with_peer(const struct awdl_state *state, uint64_t now, uint64_t then,
++                                 const struct awdl_peer *peer) {
++	int slot = awdl_sync_current_eaw(now, &state->sync) % AWDL_CHANSEQ_LENGTH;
++	int other = awdl_sync_current_eaw(then, &state->sync) % AWDL_CHANSEQ_LENGTH;
++
++	return awdl_chan_num(state->channel.sequence[slot], state->channel.enc) ==
++	       awdl_chan_num(state->channel.sequence[other], state->channel.enc) &&
++	       awdl_same_channel_as_peer(state, then, peer);
++}
++
+ double awdl_can_send_unicast_in(const struct awdl_state *state, const struct awdl_peer *peer, uint64_t now, int guard) {
+ 	uint64_t next_aw = awdl_sync_next_aw_us(now, &state->sync);
+ 	uint64_t _guard = ieee80211_tu_to_usec(guard);
+ 	uint64_t eaw = ieee80211_tu_to_usec(64);
++	int slot = awdl_sync_current_eaw(now, &state->sync) % AWDL_CHANSEQ_LENGTH;
+ 
+ 	if (!awdl_same_channel_as_peer(state, now, peer))
+ 		return usec_to_sec(next_aw); /* try again in the next slot */
+ 
+-	if (next_aw < _guard) { /* we are at the end of slot */
+-		if (awdl_same_channel_as_peer(state, now + eaw, peer)) {
++	/* Data goes at the rates of the master channel, which a peer does not hear
++	 * on the social channel both visit in between. */
++	if (awdl_chan_num(state->channel.sequence[slot], state->channel.enc) !=
++	    awdl_chan_num(state->channel.master, state->channel.enc) &&
++	    awdl_meets_on_master(state, now, peer))
++		return usec_to_sec(next_aw);
++
++	if (next_aw < ieee80211_tu_to_usec(AWDL_UNICAST_DRAIN_TU)) { /* we are at the end of slot */
++		if (awdl_stays_with_peer(state, now, now + eaw, peer)) {
+ 			return 0; /* we are on the same channel in next slot, ignore guard */
+ 		} else {
+-			return -usec_to_sec(_guard - next_aw);
++			return usec_to_sec(next_aw); /* try again in the next slot */
+ 		}
+ 	} else if (eaw - next_aw < _guard) {
+-		if (awdl_same_channel_as_peer(state, now - eaw, peer)) {
++		if (awdl_stays_with_peer(state, now, now - eaw, peer)) {
+ 			return 0; /* we were on the same channel last slot, ignore guard */
+ 		} else {
+ 			return usec_to_sec(_guard - (eaw - next_aw));
+diff --git a/src/schedule.h b/src/schedule.h
+index 7fafab7..624578f 100644
+--- a/src/schedule.h
++++ b/src/schedule.h
+@@ -26,6 +26,10 @@
+ #include "peers.h"
+ 
+ #define AWDL_UNICAST_GUARD_TU 3
++/* What was handed to the radio last has to be out before the channel changes:
++ * its queue holds some 12 ms of frames, and those that are left are sent on
++ * the wrong channel, where nobody answers. */
++#define AWDL_UNICAST_DRAIN_TU 16
+ #define AWDL_MULTICAST_GUARD_TU 16
+ 
+ double usec_to_sec(uint64_t usec);
 diff --git a/src/state.c b/src/state.c
 index 6427612..92178a7 100644
 --- a/src/state.c

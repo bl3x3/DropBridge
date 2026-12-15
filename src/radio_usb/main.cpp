@@ -44,6 +44,7 @@
 
 #include "DeviceConfig.h"
 #include "IRadio.h"
+#include "IRtlRadio.h"
 #include "RadiotapBuilder.h"
 #include "RxPacket.h"
 #include "SelectedChannel.h"
@@ -52,10 +53,14 @@
 #include "logger.h"
 #include "radio_link.h"
 #include "peer_telemetry.h"
+#include "rx_aggregation.h"
+#include "tx_aggregation.h"
+#include "tx_rate.h"
 
 namespace {
 
 constexpr int kRssiFloorDbm = -110;
+constexpr int kReportEvery = 2;
 constexpr size_t kRadiotapBytes = 10;
 constexpr uint32_t kRadiotapPresent = (1u << 1) | (1u << 5);
 constexpr uint16_t kDefaultPort = 49876;
@@ -86,10 +91,15 @@ ChannelWidth_t width_from_mhz(int mhz) {
 }
 
 /* channel.ChannelOffset is the primary-channel index inside the wide channel
- * ({0,+6,+2,-2,-6} for 80 MHz). Passing 0 for an 80 MHz channel made the
- * 8821C tune its centre to the primary channel, so an 80 MHz tune came up
- * deaf. Map the common 5 GHz blocks; 20/40 MHz keep offset 0. */
+ * ({0,+6,+2,-2,-6} for 80 MHz; 1 lower, 2 upper for 40 MHz). Passing 0 for an
+ * 80 MHz channel made the 8821C tune its centre to the primary channel, so an
+ * 80 MHz tune came up deaf; for 40 MHz it left the chip without the side the
+ * primary is on, which it needs to place 20 MHz frames. Maps the 5 GHz blocks. */
 uint8_t channel_offset_for(uint8_t channel, int width_mhz) {
+    if (width_mhz == 40 && channel >= 36) {
+        const int first = channel >= 149 ? 149 : 36;
+        return ((channel - first) / 4) % 2 == 0 ? 1 : 2;
+    }
     if (width_mhz != 80) return 0;
     static const uint8_t blocks[] = {36, 52, 100, 116, 132, 149};
     for (uint8_t block : blocks) {
@@ -155,7 +165,8 @@ class OutQueue {
     }
 
   private:
-    static constexpr size_t kMaxQueued = 256;
+    // A few aggregates of 64: they arrive in one burst.
+    static constexpr size_t kMaxQueued = 1024;
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::vector<uint8_t>> queue_;
@@ -187,7 +198,59 @@ long long elapsed_ms() {
         .count();
 }
 
+/* What the RX thread leaves for the thread that may transmit. */
+class AgreementInbox {
+  public:
+    void asked(const block_ack::Request &request) {
+        std::lock_guard<std::mutex> lock(mu_);
+        // A peer repeats its request until it is answered; answer it once.
+        for (auto &waiting : requests_) {
+            if (waiting.peer == request.peer && waiting.tid == request.tid) {
+                waiting = request;
+                return;
+            }
+        }
+        if (requests_.size() < RxAggregation::kMaxSessions) requests_.push_back(request);
+        cv_.notify_one();
+    }
+
+    /* Waits up to `limit` for requests; returns at once with what is there. */
+    std::vector<block_ack::Request> wait(std::chrono::milliseconds limit) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait_for(lock, limit, [&] { return stop_ || !requests_.empty(); });
+        return std::exchange(requests_, {});
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+        cv_.notify_all();
+    }
+
+  private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<block_ack::Request> requests_;
+    bool stop_ = false;
+};
+
+/* Aggregation towards this PC; `enabled` is the AIRBRIDGE_NO_BLOCK_ACK switch. */
+struct Aggregation {
+    bool enabled = true;
+    RxAggregation rx;
+    AgreementInbox inbox;
+    // Held while frames move from the reorder buffers to the queue, so that two
+    // threads cannot swap them.
+    std::mutex order;
+};
+
+void queue_message(std::vector<uint8_t> message, OutQueue &queue) {
+    if (queue.push(std::move(message))) g_rx_dropped.fetch_add(1);
+    g_rx_queued.fetch_add(1);
+}
+
 void on_rx(const Packet &packet, OutQueue &queue, FilterState &state,
+           Aggregation &aggregation, TxRate &tx_rate, TxAggregation &tx_aggregation,
            std::atomic<bool> &client_ready) {
     g_rx_cb.fetch_add(1);
     if (!client_ready.load(std::memory_order_relaxed)) return;
@@ -197,11 +260,19 @@ void on_rx(const Packet &packet, OutQueue &queue, FilterState &state,
         return;
     }
     const std::span<uint8_t> frame = packet.Data;
+    if (aggregation.enabled && frame.size() >= 20 && frame[0] == 0x84) {
+        std::lock_guard<std::mutex> order(aggregation.order);
+        std::vector<RxAggregation::Message> ready;
+        aggregation.rx.window_moved(frame, ready);
+        for (auto &message : ready) queue_message(std::move(message), queue);
+    }
     if (frame.size() < 24) {
         g_rx_small.fetch_add(1);
         return;
     }
 
+    std::array<uint8_t, 6> own{};
+    bool to_own = false;
     {
         std::lock_guard<std::mutex> lock(state.mu);
         if (state.has_bssid &&
@@ -209,7 +280,30 @@ void on_rx(const Packet &packet, OutQueue &queue, FilterState &state,
             g_rx_filtered.fetch_add(1);
             return;
         }
-        if (state.has_own) g_peer.observe(packet, state.own);
+        if (state.has_own) {
+            g_peer.observe(packet, state.own);
+            own = state.own;
+            to_own = std::memcmp(frame.data() + 4, own.data(), own.size()) == 0;
+        }
+    }
+    if (to_own && packet.RxAtrib.physt && packet.RxAtrib.rssi[0] != 0) {
+        TxRate::Mac from;
+        std::memcpy(from.data(), frame.data() + 10, from.size());
+        tx_rate.heard(from, kRssiFloorDbm + packet.RxAtrib.rssi[0], TxRate::Clock::now());
+    }
+    std::vector<RxAggregation::Message> ready;
+    if (aggregation.enabled && to_own && (frame[0] & 0x0c) == 0x00) {
+        if (const auto request = block_ack::parse_request(frame, own)) {
+            aggregation.inbox.asked(*request);
+        } else if (const auto answer = block_ack::parse_response(frame, own)) {
+            tx_aggregation.answered(*answer);
+        } else if (const auto ended = block_ack::parse_delba(frame, own)) {
+            if (!ended->by_sender) tx_aggregation.ended(*ended);
+            std::lock_guard<std::mutex> order(aggregation.order);
+            aggregation.rx.close(*ended, ready);
+            for (auto &message : ready) queue_message(std::move(message), queue);
+            ready.clear();
+        }
     }
 
     std::vector<uint8_t> message(sizeof(radio_link_header) + kRadiotapBytes +
@@ -229,8 +323,13 @@ void on_rx(const Packet &packet, OutQueue &queue, FilterState &state,
         g_rx_small.fetch_add(1);
         return;
     }
-    if (queue.push(std::move(message))) g_rx_dropped.fetch_add(1);
-    g_rx_queued.fetch_add(1);
+    if (aggregation.enabled && to_own) {
+        std::lock_guard<std::mutex> order(aggregation.order);
+        const bool taken = aggregation.rx.take(frame, message, RxAggregation::Clock::now(), ready);
+        for (auto &held : ready) queue_message(std::move(held), queue);
+        if (taken) return;
+    }
+    queue_message(std::move(message), queue);
 }
 
 int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
@@ -337,6 +436,12 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
     if (retry_limit < 0) retry_limit = 0;
     if (retry_limit > 63) retry_limit = 63;
     config.tx.retry_limit = retry_limit;
+    // The chip says of every second frame whether it was acknowledged; it can
+    // report about 1300 frames a second.
+    config.tx.report = kReportEvery;
+    // With its queue full the chip takes nothing until it has sent something.
+    // Giving up after 20 ms threw the frame away; wait for it instead.
+    config.tx.no_cancel_multipkt = true;
     // AWDL sequences mix 5 GHz and 2.4 GHz slots. With the firmware fast path
     // (H2C 0x1D, Jaguar2) a cross-band hop costs ~2 ms instead of ~90 ms, so
     // the per-superframe social-channel slot becomes affordable.
@@ -463,6 +568,12 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
 
         OutQueue queue;
     FilterState state;
+    Aggregation aggregation;
+    aggregation.enabled = !env_flag("AIRBRIDGE_NO_BLOCK_ACK");
+    TxRate tx_rate(width_mhz);
+    TxAggregation tx_aggregation;
+    // Transmitting and retuning happen on two threads once block ack is on.
+    std::mutex tx_mu;
     std::atomic<bool> client_ready{false};
     std::atomic<bool> send_failed{false};
     std::atomic<bool> rx_ended{false};
@@ -547,7 +658,8 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
             logger->warn("shutdown: rx thread entering StartRxLoop");
             try {
                 radio->StartRxLoop([&](const Packet &packet) {
-                    on_rx(packet, queue, state, client_ready);
+                    on_rx(packet, queue, state, aggregation, tx_rate, tx_aggregation,
+                          client_ready);
                 });
                 logger->warn("shutdown: rx thread returned from StartRxLoop");
             } catch (const std::exception &error) {
@@ -572,7 +684,90 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
         }
     });
 
-    std::atomic<uint64_t> tx_sent{0}, tx_failed{0};
+    std::atomic<uint64_t> tx_sent{0}, tx_failed{0}, tx_fast{0}, tx_busy_us{0};
+
+    auto *realtek = dynamic_cast<IRtlRadio *>(radio.get());
+    // The tag the next frame is reported under; hold tx_mu from here to the send.
+    const auto next_tag = [realtek]() -> uint8_t {
+        return realtek ? realtek->NextTxReportTag().value_or(0) : 0;
+    };
+
+    // Answers block-ack requests and gives up on frames that stay missing. The
+    // RX thread must not transmit: it is the one that completes USB transfers.
+    std::thread agreements;
+    if (aggregation.enabled) {
+        agreements = std::thread([&] {
+            while (client_ready.load()) {
+                const auto requests = aggregation.inbox.wait(std::chrono::milliseconds(20));
+                if (!client_ready.load()) break;
+                const auto now = RxAggregation::Clock::now();
+                std::vector<RxAggregation::Message> ready;
+                for (const auto &request : requests) {
+                    std::array<uint8_t, 6> own{}, bssid{};
+                    {
+                        std::lock_guard<std::mutex> lock(state.mu);
+                        own = state.own;
+                        bssid = state.bssid;
+                    }
+                    // Ready before the answer: the first aggregate may follow it
+                    // within microseconds.
+                    {
+                        std::lock_guard<std::mutex> order(aggregation.order);
+                        aggregation.rx.open(request, now, ready);
+                        for (auto &message : ready) queue_message(std::move(message), queue);
+                        ready.clear();
+                    }
+                    const auto answer = block_ack::response(request, own, bssid);
+                    bool sent = false;
+                    {
+                        std::lock_guard<std::mutex> lock(tx_mu);
+                        sent = radio->send_packet(answer.data(), answer.size());
+                    }
+                    logger->warn("radio: block ack agreed, tid {} window {} start {}{}",
+                                 static_cast<int>(request.tid),
+                                 static_cast<int>(block_ack::granted_frames(request)),
+                                 static_cast<int>(request.start_sequence),
+                                 sent ? "" : " (answer not sent)");
+                }
+                {
+                    std::lock_guard<std::mutex> order(aggregation.order);
+                    aggregation.rx.expire(now, ready);
+                    for (auto &message : ready) queue_message(std::move(message), queue);
+                }
+
+                const auto due = tx_aggregation.due(TxAggregation::Clock::now());
+                if (due.closed) {
+                    std::lock_guard<std::mutex> lock(tx_mu);
+                    radio->ClearAmpduMode();
+                }
+                if (due.opened) {
+                    devourer::AmpduMode mode;
+                    mode.enabled = true;
+                    mode.tid = OutgoingSession::kTid;
+                    // The descriptor counts in pairs.
+                    mode.max_num = static_cast<uint8_t>(std::clamp<int>(*due.opened / 2, 1, 31));
+                    mode.no_ack = false;
+                    std::lock_guard<std::mutex> lock(tx_mu);
+                    const bool set = radio->SetAmpduMode(mode);
+                    if (!set) tx_aggregation.refuse();
+                    logger->warn("radio: the station takes aggregates of {} frames{}",
+                                 static_cast<int>(*due.opened), set ? "" : "; not used");
+                }
+                if (due.window) {
+                    std::array<uint8_t, 6> own{};
+                    {
+                        std::lock_guard<std::mutex> lock(state.mu);
+                        own = state.own;
+                    }
+                    const auto told = block_ack::window_start(
+                        due.window->first, own, OutgoingSession::kTid, due.window->second);
+                    std::lock_guard<std::mutex> lock(tx_mu);
+                    tx_rate.other_frame(next_tag());
+                    radio->send_packet(told.data(), told.size());
+                }
+            }
+        });
+    }
 
     // Periodic link counters: a transfer's CRC share must be visible while it
     // runs, not only in the teardown line. AIRBRIDGE_LINK_STATS keeps them at
@@ -582,6 +777,7 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
     stats_stop = false;
     stats_thread = std::thread([&] {
         auto previous_sample = std::chrono::steady_clock::now();
+        std::string last_outcomes;
         while (!stats_stop.load()) {
             for (int tick = 0; tick < 50 && !stats_stop.load(); tick++) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -601,12 +797,31 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
             } catch (const std::exception &error) {
                 logger->warn("radio: thermal sample unavailable: {}", error.what());
             }
+            const auto agreed = aggregation.rx.counters();
+            std::string outcomes;
+            const auto by_rate = tx_rate.outcomes();
+            for (size_t i = 0; i < by_rate.size(); i++) {
+                const auto &one = by_rate[i];
+                if (one.acknowledged + one.lost == 0) continue;
+                outcomes += (i == 0 ? std::string(" base:") : " mcs" + std::to_string(i - 1) + ":") +
+                            std::to_string(one.acknowledged) + "/" + std::to_string(one.lost) +
+                            "/" + std::to_string(one.repeats);
+            }
+            if (!outcomes.empty() && outcomes != last_outcomes) {
+                const auto agreed = tx_aggregation.counters();
+                logger->warn("radio: sent (acknowledged/lost/repeats){}; {} ms handing {} frames to the chip; "
+                             "{} in aggregates, window told {} times",
+                             outcomes, tx_busy_us.load() / 1000, tx_sent.load(), agreed.numbered,
+                             agreed.tellings);
+                last_outcomes = outcomes;
+            }
             if (stats_at_warn) {
                 logger->warn(
-                    "radio: stats cb={} crc={} small={} filtered={} queued={} drop={} tx={} failed={}",
+                    "radio: stats cb={} crc={} small={} filtered={} queued={} drop={} tx={} failed={} ba={} ba_waited={} tx_fast={}",
                     g_rx_cb.load(), g_rx_crc.load(), g_rx_small.load(),
                     g_rx_filtered.load(), g_rx_queued.load(),
-                    g_rx_dropped.load(), tx_sent.load(), tx_failed.load());
+                    g_rx_dropped.load(), tx_sent.load(), tx_failed.load(),
+                    agreed.agreements, agreed.waited, tx_fast.load());
                 logger->warn(
                     "radio: peer frames={} fps={:.1f} rssi={} rssi_n={} bytes={} rate={} bw={} sgi={} thermal={}/{} thermal_valid={}",
                     sample.frames, sample.frames / seconds, rssi, sample.signal_samples,
@@ -614,10 +829,11 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
                     static_cast<unsigned>(thermal.raw), thermal.delta, thermal.valid);
             } else {
                 logger->info(
-                    "radio: stats cb={} crc={} small={} filtered={} queued={} drop={} tx={} failed={}",
+                    "radio: stats cb={} crc={} small={} filtered={} queued={} drop={} tx={} failed={} ba={} ba_waited={} tx_fast={}",
                     g_rx_cb.load(), g_rx_crc.load(), g_rx_small.load(),
                     g_rx_filtered.load(), g_rx_queued.load(),
-                    g_rx_dropped.load(), tx_sent.load(), tx_failed.load());
+                    g_rx_dropped.load(), tx_sent.load(), tx_failed.load(),
+                    agreed.agreements, agreed.waited, tx_fast.load());
                 logger->info(
                     "radio: peer frames={} fps={:.1f} rssi={} rssi_n={} bytes={} rate={} bw={} sgi={} thermal={}/{} thermal_valid={}",
                     sample.frames, sample.frames / seconds, rssi, sample.signal_samples,
@@ -626,6 +842,28 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
             }
         }
     });
+    const bool log_losses = env_flag("AIRBRIDGE_LOG_LOSSES");
+    radio->SetTxReportSink([&tx_rate, log_losses, logger](const devourer::TxReport &report) {
+        if (log_losses && !report.bmc)
+            logger->warn("txr {} {} {}", report.state, report.data_retries, report.queue_time_raw);
+        if (!report.bmc)
+            tx_rate.reported(report.sw_define, report.state == 0, report.data_retries,
+                             TxRate::Clock::now());
+    });
+    // AIRBRIDGE_CLIENT_RATE=1 leaves every frame at the rate awdld gave it.
+    const bool fast_data = !env_flag("AIRBRIDGE_CLIENT_RATE");
+    const bool tx_agreements = aggregation.enabled && !env_flag("AIRBRIDGE_NO_TX_BLOCK_ACK");
+    // AIRBRIDGE_DATA_RATE names one rate for all of them, such as VHT1SS_MCS8/40.
+    const char *one_rate = std::getenv("AIRBRIDGE_DATA_RATE");
+    std::array<std::vector<uint8_t>, 8> data_headers;
+    for (size_t mcs = 0; mcs < data_headers.size(); mcs++) {
+        data_headers[mcs] = devourer::build_stream_radiotap(
+            devourer::parse_tx_mode_str(
+                one_rate && *one_rate ? std::string(one_rate)
+                                      : "MCS" + std::to_string(mcs) +
+                                            (width_mhz >= 40 ? "/40" : "/20")),
+            false);
+    }
     for (;;) {
         radio_link_header header{};
         if (!recv_exact(client, &header, sizeof(header))) break;
@@ -641,11 +879,48 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
         }
 
         if (header.type == RADIO_LINK_TX) {
+            std::lock_guard<std::mutex> lock(tx_mu);
+            if (const size_t frame = fast_data ? TxRate::data_offset(payload) : 0) {
+                TxRate::Mac station;
+                std::memcpy(station.data(), payload.data() + frame + 4, station.size());
+                const auto now = TxRate::Clock::now();
+                if (tx_agreements) {
+                    if (const auto ask = tx_aggregation.before_frame(station, now)) {
+                        std::array<uint8_t, 6> own{}, bssid{};
+                        {
+                            std::lock_guard<std::mutex> state_lock(state.mu);
+                            own = state.own;
+                            bssid = state.bssid;
+                        }
+                        const auto request = block_ack::request(
+                            ask->station, own, bssid, OutgoingSession::kTid, ask->dialog_token,
+                            ask->start_sequence);
+                        tx_rate.other_frame(next_tag());
+                        radio->send_packet(request.data(), request.size());
+                    }
+                }
+                const int mcs = tx_rate.mcs_for(station, next_tag(), now);
+                if (mcs != TxRate::kClientRate) {
+                    const auto &rated = data_headers[static_cast<size_t>(mcs)];
+                    payload.erase(payload.begin(), payload.begin() + static_cast<ptrdiff_t>(frame));
+                    if (tx_agreements) {
+                        auto numbered = tx_aggregation.numbered(station, payload, now);
+                        if (!numbered.empty()) payload = std::move(numbered);
+                    }
+                    payload.insert(payload.begin(), rated.begin(), rated.end());
+                    tx_fast.fetch_add(1);
+                }
+            } else {
+                tx_rate.other_frame(next_tag());
+            }
+            const auto started = std::chrono::steady_clock::now();
             if (radio->send_packet(payload.data(), payload.size())) {
                 ++tx_sent;
             } else {
                 ++tx_failed;
             }
+            tx_busy_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started).count());
         } else if (header.type == RADIO_LINK_SET_CHANNEL &&
                    payload.size() == 1) {
             const uint8_t previous = radio->GetSelectedChannel().Channel;
@@ -662,6 +937,7 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
                     // FastRetune keeps the firmware fast path when it is
                     // configured (cross-band included) and falls back to the
                     // full SetMonitorChannel itself otherwise.
+                    std::lock_guard<std::mutex> lock(tx_mu);
                     radio->FastRetune(target);
                     channel = target;
                     logger->warn("radio: channel {} -> {} ({} us, confirmed retune)",
@@ -730,6 +1006,8 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
         if (send_failed || rx_ended) break;
     }
 
+    radio->SetTxReportSink(nullptr);
+    radio->ClearAmpduMode();
     stats_stop = true;
     if (stats_thread.joinable()) stats_thread.join();
     logger->info("radio: client gone; tx sent {} failed {}; stopping",
@@ -739,6 +1017,8 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
                  g_rx_filtered.load(), g_rx_queued.load(), g_rx_dropped.load());
 
     client_ready = false;
+    aggregation.inbox.stop();
+    if (agreements.joinable()) agreements.join();
     // AWDL hops to the social channel for one slot in sixteen, so a client that
     // goes away there would leave the radio on channel 6: the next HELLO then
     // announces 6 and awdld refuses to start until the radio is restarted. Go

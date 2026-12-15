@@ -165,9 +165,14 @@ void mdns_from_local() {
         const bool query = mdns_is_query(buffer, n);
         {
             std::lock_guard<std::mutex> lock(g_peer_mu);
-            g_peer_ip = ip;
-            g_peer_port = port;
-            g_have_peer = true;
+            // Questions from the link belong to whoever announces: a browser
+            // that asks every second must not take them from the receiver, or
+            // this PC vanishes from iPhones while someone looks for one.
+            if (!query || !g_have_peer) {
+                g_peer_ip = ip;
+                g_peer_port = port;
+                g_have_peer = true;
+            }
             if (query) {
                 g_querier_ip = ip;
                 g_querier_port = port;
@@ -303,6 +308,8 @@ void outbound_connection(intptr_t local) {
         local_tcp_close(local);
         return;
     }
+    int one = 1;
+    lwip_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     // The receive poll is what lets the lwIP reader notice `stop`; without it
     // the teardown below could wait forever.
     timeval poll{1, 0};

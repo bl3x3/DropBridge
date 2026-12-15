@@ -101,10 +101,13 @@ bool ipc_send_frame(const uint8_t *data, size_t len) {
         return false;
     }
     if (len == 0 || len > kMaxFrame) return false;
-    uint8_t header[2] = {static_cast<uint8_t>(len & 0xff),
-                         static_cast<uint8_t>((len >> 8) & 0xff)};
-    return send_all(g_ipc, header, sizeof(header)) &&
-           send_all(g_ipc, data, len);
+    // In one piece: the two bytes of length by themselves made the frame after
+    // them wait for an acknowledgement of the local connection.
+    uint8_t message[2 + kMaxFrame];
+    message[0] = static_cast<uint8_t>(len & 0xff);
+    message[1] = static_cast<uint8_t>((len >> 8) & 0xff);
+    std::memcpy(message + 2, data, len);
+    return send_all(g_ipc, message, 2 + len);
 }
 
 err_t netif_output_ip6(struct netif *, struct pbuf *p, const ip6_addr_t *) {
@@ -259,6 +262,9 @@ bool accept_awdld() {
     if (setsockopt(g_ipc, SOL_SOCKET, SO_SNDTIMEO,
             reinterpret_cast<const char *>(&kIpcSendTimeoutMs), sizeof(kIpcSendTimeoutMs)) != 0)
         return false;
+    const BOOL nodelay = TRUE;
+    setsockopt(g_ipc, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay),
+               sizeof(nodelay));
     uint8_t hello[20];
     size_t got = 0;
     while (got < sizeof(hello)) {

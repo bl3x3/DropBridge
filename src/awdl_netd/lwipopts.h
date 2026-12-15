@@ -42,7 +42,8 @@
 #define LWIP_NUM_NETIF_CLIENT_DATA 0
 #define LWIP_SINGLE_NETIF 1
 
-#define MEM_SIZE (512 * 1024)
+/* Room for what one connection may have on its way, several times over. */
+#define MEM_SIZE (4 * 1024 * 1024)
 #define MEMP_NUM_PBUF 64
 #define MEMP_NUM_SYS_TIMEOUT 128
 /* Upstream's default of 8 struct tcpip_msg entries at the IPC->lwIP boundary
@@ -59,15 +60,23 @@
 #define MEMP_NUM_TCPIP_MSG_INPKT 64
 #endif
 #define MEMP_NUM_TCP_PCB 16
-#define MEMP_NUM_TCP_SEG 128
+#define MEMP_NUM_TCP_SEG 2048
 #define PBUF_POOL_SIZE 256
 #define PBUF_POOL_BUFSIZE 1600
 #define TCP_MSS 1360
 #define LWIP_WND_SCALE 1
 #define TCP_RCV_SCALE 2
 #define TCP_WND (240 * 1024)
-#define TCP_SND_BUF (32 * 1024)
-#define TCP_SND_QUEUELEN 64
+/* 32 KB on its way at most held sending to about 1.2 MB/s: an answer takes
+ * 10-30 ms over AWDL. */
+#define TCP_SND_BUF (256 * 1024)
+#define TCP_SND_QUEUELEN 512
+#define TCP_SNDLOWAT (32 * 1024)
+/* lwIP counts its retransmission timer in ticks of twice this and never waits
+ * less than about three of them. At the default 250 ms a lost tail cost 1.5 s,
+ * then 3, then 6: one sending stood still for 11 s. Now 0.3, 0.6, 1.2 s. */
+#define TCP_TMR_INTERVAL 50
+#define LWIP_TCP_RTO_TIME 1000
 
 #define LWIP_ND6_NUM_NEIGHBORS 8
 #define LWIP_ND6_NUM_DESTINATIONS 8

@@ -48,5 +48,9 @@ $configure = @(
 if ($LASTEXITCODE -ne 0) { throw "awdld configure failed ($LASTEXITCODE)" }
 & $cmake --build $build --parallel 8
 if ($LASTEXITCODE -ne 0) { throw "awdld build failed ($LASTEXITCODE)" }
+foreach ($test in 'election_test', 'schedule_test') {
+    & (Join-Path $build "$test.exe")
+    if ($LASTEXITCODE -ne 0) { throw "$test failed ($LASTEXITCODE)" }
+}
 
 Write-Host "awdld: $(Join-Path $build 'awdld.exe')"

@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [int]$Channel = 149,
-    [int]$Width = 20,
+    [int]$Width = 40,
     [ValidateSet('social', 'fixed')]
     [string]$ChannelSequence = 'social',
     [switch]$NoTcpMerge,

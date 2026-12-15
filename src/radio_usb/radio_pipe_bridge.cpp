@@ -30,6 +30,10 @@ SOCKET connect_tcp() {
         addr.sin_port = htons(kTcpPort);
         inet_pton(AF_INET, kTcpHost, &addr.sin_addr);
         if (connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+            // A frame must not wait for the one before it to be acknowledged.
+            const BOOL nodelay = TRUE;
+            setsockopt(sock, IPPROTO_TCP, TCP_NODELAY,
+                       reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
             return sock;
         }
         closesocket(sock);

@@ -56,6 +56,19 @@ index 1759a60..3fee0a8 100644
      /* env: DEVOURER_KFR_OFLD — Kestrel FastRetune firmware IO-offload (mac_ax
       * fwofld.c): batch the whole same-sub-band hop (RF18/0xcf channel set + BB
       * reset + fixed TX power) into ONE FW_OFLD/CMD_OFLD_REG H2C the on-chip fw
+diff --git a/src/jaguar2/FrameParserJaguar2.h b/src/jaguar2/FrameParserJaguar2.h
+index c6a97ea..76d6db7 100644
+--- a/src/jaguar2/FrameParserJaguar2.h
++++ b/src/jaguar2/FrameParserJaguar2.h
+@@ -66,6 +66,8 @@ constexpr size_t RXDESC_SIZE_8822B = 24; /* RX_DESC_SIZE_88XX */
+  * to aggregate co-queued same-RA/TID frames into an A-MPDU (spike knobs
+  * DEVOURER_TX_AMPDU / DEVOURER_TX_QSEL; see DeviceConfig debug section). */
+ #define SET_TX_DESC_AGG_EN_8822B(d, v)        SET_BITS_TO_LE_4BYTE((d) + 0x08, 12, 1, v)
++/* The sequence number a frame goes out with when EN_HWSEQ is 0. */
++#define SET_TX_DESC_SW_SEQ_8822B(d, v)        SET_BITS_TO_LE_4BYTE((d) + 0x24, 12, 12, v)
+ #define SET_TX_DESC_MAX_AGG_NUM_8822B(d, v)   SET_BITS_TO_LE_4BYTE((d) + 0x0C, 17, 5, v)
+ #define SET_TX_DESC_AMPDU_DENSITY_8822B(d, v) SET_BITS_TO_LE_4BYTE((d) + 0x08, 20, 3, v)
+ #define SET_TX_DESC_RTY_LMT_EN_8822B(d, v) SET_BITS_TO_LE_4BYTE((d) + 0x10, 17, 1, v)
 diff --git a/src/jaguar2/HalJaguar2.cpp b/src/jaguar2/HalJaguar2.cpp
 index 438ec52..fd6c911 100644
 --- a/src/jaguar2/HalJaguar2.cpp
@@ -217,7 +230,7 @@ index 284e618..e7f601a 100644
  
  /* Factory: returns the calibration impl for the given chip. cut / is_2t2r come
 diff --git a/src/jaguar2/RtlJaguar2Device.cpp b/src/jaguar2/RtlJaguar2Device.cpp
-index 4160711..6e8042e 100644
+index 4160711..7dcacff 100644
 --- a/src/jaguar2/RtlJaguar2Device.cpp
 +++ b/src/jaguar2/RtlJaguar2Device.cpp
 @@ -728,6 +728,7 @@ void RtlJaguar2Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
@@ -263,3 +276,20 @@ index 4160711..6e8042e 100644
  }
  
  void RtlJaguar2Device::FastSetBandwidth(ChannelWidth_t bw) {
+@@ -1837,7 +1852,15 @@ size_t RtlJaguar2Device::build_tx_block(const uint8_t *packet, size_t length,
+      * DEVOURER_TX_QSEL / DEVOURER_TX_AMPDU spike knobs override for
+      * register-level experimentation. All inside the checksummed span —
+      * re-checksum once at the end. */
+-    if (am.enabled) {
++    /* Only unicast QoS data can be part of an aggregate. Anything else keeps
++     * the plain descriptor. */
++    const bool aggregatable =
++        frame_len >= 26 && (dot11[0] & 0x8c) == 0x88 && !bmc;
++    if (am.enabled && aggregatable) {
++      /* The receiver orders an agreement's frames by number, and the hardware
++       * counter is shared with every other frame: keep the caller's. */
++      SET_TX_DESC_EN_HWSEQ_8822B(out, 0);
++      SET_TX_DESC_SW_SEQ_8822B(out, (dot11[22] >> 4) | (dot11[23] << 4));
+       SET_TX_DESC_QSEL_8822B(out, am.tid);
+       SET_TX_DESC_AGG_EN_8822B(out, 1);
+       SET_TX_DESC_MAX_AGG_NUM_8822B(out, am.max_num & 0x1f);

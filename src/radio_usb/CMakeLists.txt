@@ -43,6 +43,12 @@ add_test(NAME peer_telemetry COMMAND peer_telemetry_test)
 add_executable(channel_completion_test channel_completion_test.cpp)
 target_include_directories(channel_completion_test PRIVATE "${AIRBRIDGE_DEVOURER_SOURCE}/src")
 add_test(NAME channel_completion COMMAND channel_completion_test)
+add_executable(rx_aggregation_test rx_aggregation_test.cpp)
+add_test(NAME rx_aggregation COMMAND rx_aggregation_test)
+add_executable(tx_rate_test tx_rate_test.cpp)
+add_test(NAME tx_rate COMMAND tx_rate_test)
+add_executable(tx_aggregation_test tx_aggregation_test.cpp)
+add_test(NAME tx_aggregation COMMAND tx_aggregation_test)
 
 # awdld (WinAWDL/OWL) still opens the named pipe; this byte pump connects it to
 # the TCP radio without touching the wire protocol.

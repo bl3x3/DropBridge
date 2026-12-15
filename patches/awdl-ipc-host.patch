@@ -410,7 +410,7 @@ index 7c283b1..7dea6a4 100644
  MIN_READ_BYTES_PER_SECOND = 64 * KIB
  MAX_METADATA_BYTES = 1 * MIB
 diff --git a/awdl/CMakeLists.txt b/awdl/CMakeLists.txt
-index 87868b0..0465bb0 100644
+index 87868b0..063f4f0 100644
 --- a/awdl/CMakeLists.txt
 +++ b/awdl/CMakeLists.txt
 @@ -39,10 +39,16 @@ target_link_libraries(awdl PUBLIC owl_build radiotap)
@@ -441,7 +441,7 @@ index 87868b0..0465bb0 100644
  # Static, so the daemon does not need the MinGW runtime DLLs beside it.
  # The wrap routes OWL's log calls through main.c, which can redact them.
  target_link_options(awdld PRIVATE -static -Wl,--wrap=log_log)
-@@ -81,3 +87,8 @@ add_executable(redact_test tests/redact_test.c win/redact.c)
+@@ -81,3 +87,13 @@ add_executable(redact_test tests/redact_test.c win/redact.c)
  target_include_directories(redact_test PRIVATE win)
  target_compile_options(redact_test PRIVATE -Wall -Wextra -Werror)
  target_link_options(redact_test PRIVATE -static)
@@ -450,6 +450,11 @@ index 87868b0..0465bb0 100644
 +add_executable(election_test tests/election_test.c compat/ether.c)
 +target_link_libraries(election_test PRIVATE awdl)
 +target_link_options(election_test PRIVATE -static)
++
++# DropBridge: data waits out the social channel and the end of a slot.
++add_executable(schedule_test tests/schedule_test.c compat/ether.c)
++target_link_libraries(schedule_test PRIVATE awdl)
++target_link_options(schedule_test PRIVATE -static)
 diff --git a/awdl/tests/election_test.c b/awdl/tests/election_test.c
 new file mode 100644
 index 0000000..cebfeb0
@@ -516,12 +521,78 @@ index 0000000..cebfeb0
 +		puts("election_test: ok");
 +	return failures != 0;
 +}
+diff --git a/awdl/tests/schedule_test.c b/awdl/tests/schedule_test.c
+new file mode 100644
+index 0000000..6ad02ee
+--- /dev/null
++++ b/awdl/tests/schedule_test.c
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++/* When unicast data may go out, for a peer that visits channel 6 with us. */
++#include <stdio.h>
++#include <string.h>
++
++#include "schedule.h"
++
++static int failures;
++#define CHECK(condition)                                                                            \
++	do {                                                                                        \
++		if (!(condition)) {                                                                 \
++			fprintf(stderr, "%d: %s\n", __LINE__, #condition);                          \
++			failures++;                                                                 \
++		}                                                                                   \
++	} while (0)
++
++#define SLOT_US (64 * 1024)
++static struct awdl_state state;
++static struct awdl_peer peer;
++
++static struct awdl_chan on(uint8_t number) {
++	struct awdl_chan chan = {.opclass = {number, 128}};
++	return chan;
++}
++
++/* How long data has to wait this far into slot `slot`, in ms. */
++static double wait_at(int slot, int us) {
++	uint64_t now = state.sync.last_update + (uint64_t) (slot + AWDL_CHANSEQ_LENGTH) * SLOT_US + us;
++	return awdl_can_send_unicast_in(&state, &peer, now, AWDL_UNICAST_GUARD_TU) * 1000;
++}
++
++int main(void) {
++	memset(&state, 0, sizeof(state));
++	awdl_sync_state_init(&state.sync, 1000000);
++	state.channel.enc = AWDL_CHAN_ENC_OPCLASS;
++	state.channel.master = on(149);
++	for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++)
++		state.channel.sequence[i] = peer.sequence[i] = on(i == 8 ? 6 : 149);
++
++	CHECK(wait_at(3, 30000) == 0);             /* in the middle of a slot */
++	CHECK(wait_at(3, SLOT_US - 1000) == 0);    /* the next one is the same */
++	CHECK(wait_at(7, 30000) == 0);
++	CHECK(wait_at(7, SLOT_US - 10000) > 0);    /* a hop ahead: let the queue drain */
++	CHECK(wait_at(8, 30000) > 30);             /* both on 6, data waits for 149 */
++	CHECK(wait_at(9, 1000) > 0 && wait_at(9, 1000) < 3);
++	CHECK(wait_at(9, 5000) == 0);
++
++	peer.sequence[10] = on(0); /* the peer rests in one slot */
++	CHECK(wait_at(10, 30000) > 30);
++	CHECK(wait_at(9, SLOT_US - 10000) > 0);
++
++	for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++) /* it is never on 149 */
++		peer.sequence[i] = on(6);
++	CHECK(wait_at(8, 30000) == 0);
++	CHECK(wait_at(3, 30000) > 30);
++
++	if (!failures)
++		puts("schedule_test: ok");
++	return failures != 0;
++}
 diff --git a/awdl/win/host_if_ipc.c b/awdl/win/host_if_ipc.c
 new file mode 100644
-index 0000000..745db8c
+index 0000000..9175576
 --- /dev/null
 +++ b/awdl/win/host_if_ipc.c
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,198 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/* IPC host backend for the user-space AWDL data plane PoC.
 + *
@@ -611,6 +682,10 @@ index 0000000..745db8c
 +        host_if_close(host);
 +        return NULL;
 +    }
++
++    BOOL nodelay = TRUE;
++    setsockopt(host->sock, IPPROTO_TCP, TCP_NODELAY, (const char *) &nodelay,
++               sizeof(nodelay));
 +
 +    uint8_t hello[20];
 +    memcpy(hello, "AWDL", 4);
@@ -708,10 +783,13 @@ index 0000000..745db8c
 +
 +int host_if_write(struct host_if *host, const uint8_t *packet, int len) {
 +    if (!host || len <= 0 || len > HOST_IF_MAX_PACKET) return -1;
-+    uint8_t header[2] = { (uint8_t) (len & 0xff), (uint8_t) ((len >> 8) & 0xff) };
-+    if (send_all(host->sock, header, sizeof(header)) != 0) return -1;
-+    if (send_all(host->sock, packet, len) != 0) return -1;
-+    return 0;
++    /* In one piece: the two bytes of length by themselves made the packet
++     * after them wait for an acknowledgement of the local connection. */
++    static uint8_t message[2 + HOST_IF_MAX_PACKET];
++    message[0] = (uint8_t) (len & 0xff);
++    message[1] = (uint8_t) ((len >> 8) & 0xff);
++    memcpy(message + 2, packet, (size_t) len);
++    return send_all(host->sock, message, 2 + len);
 +}
 diff --git a/awdl/win/main.c b/awdl/win/main.c
 index d93c719..0e4b627 100644

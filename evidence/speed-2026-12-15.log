@@ -1,0 +1,65 @@
+# 2026-12-15 提速实测（本机 RTL8821CU <-> Mac，信道 149，真实 AirDrop 上传；MB = 10^6 字节）
+
+## 1. Mac -> PC，20 MHz，接收聚合（30 MB x 3；改动前 1.93-2.63 MB/s）
+22:41:20.972 [radio] devourer [W] radio: block ack agreed, tid 0 window 64 start 3864
+22:41:21.974 [radio] devourer [W] radio: block ack agreed, tid 0 window 64 start 45
+22:41:32.506 [radio] devourer [W] radio: block ack agreed, tid 0 window 64 start 740
+22:42:01.291 [radio] devourer [W] radio: stats cb=190631 crc=2135 small=66725 filtered=52147 queued=69431 drop=0 tx=14541 failed=0 ba=6 ba_waited=90
+4.676 / 4.884 / 4.500 MB/s
+
+## 2. Mac -> PC，40 MHz，24 轮 20 MB，每两轮刷新一次链路：24/24 成功
+1 22:43:54.163 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.014, "ask_s": 0.041, "body_s": 2.68, "after_last_byte_s": 0.07, "MBps": 7.451}
+2 22:44:10.713 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.016, "ask_s": 0.238, "body_s": 2.71, "after_last_byte_s": 0.08, "MBps": 7.373}
+3 22:44:26.723 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.017, "ask_s": 0.029, "body_s": 2.56, "after_last_byte_s": 0.07, "MBps": 7.8}
+4 22:44:43.118 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.018, "ask_s": 0.216, "body_s": 2.45, "after_last_byte_s": 0.06, "MBps": 8.162}
+5 22:44:59.407 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.013, "ask_s": 0.233, "body_s": 2.47, "after_last_byte_s": 0.07, "MBps": 8.088}
+6 22:45:16.348 0 upload {"ok": true, "status": 200, "tcp": 0.003, "tls": 0.015, "ask_s": 0.22, "body_s": 3.17, "after_last_byte_s": 0.08, "MBps": 6.311}
+7 22:45:32.299 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.017, "ask_s": 0.044, "body_s": 2.55, "after_last_byte_s": 0.07, "MBps": 7.855}
+8 22:45:48.834 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.014, "ask_s": 0.236, "body_s": 2.57, "after_last_byte_s": 0.07, "MBps": 7.779}
+9 22:46:04.802 0 upload {"ok": true, "status": 200, "tcp": 0.003, "tls": 0.016, "ask_s": 0.049, "body_s": 2.53, "after_last_byte_s": 0.08, "MBps": 7.892}
+10 22:46:21.315 0 upload {"ok": true, "status": 200, "tcp": 0.079, "tls": 0.014, "ask_s": 0.388, "body_s": 2.8, "after_last_byte_s": 0.09, "MBps": 7.142}
+11 22:46:37.317 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.016, "ask_s": 0.044, "body_s": 2.58, "after_last_byte_s": 0.06, "MBps": 7.748}
+12 22:46:54.032 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.015, "ask_s": 0.355, "body_s": 3.04, "after_last_byte_s": 0.07, "MBps": 6.57}
+13 22:47:10.238 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.018, "ask_s": 0.023, "body_s": 2.49, "after_last_byte_s": 0.06, "MBps": 8.041}
+14 22:47:26.497 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.013, "ask_s": 0.11, "body_s": 2.87, "after_last_byte_s": 0.07, "MBps": 6.976}
+15 22:47:42.362 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.015, "ask_s": 0.038, "body_s": 2.46, "after_last_byte_s": 0.07, "MBps": 8.138}
+16 22:47:58.749 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.018, "ask_s": 0.361, "body_s": 2.59, "after_last_byte_s": 0.08, "MBps": 7.725}
+17 22:48:14.352 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.015, "ask_s": 0.051, "body_s": 2.24, "after_last_byte_s": 0.07, "MBps": 8.931}
+18 22:48:30.073 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.017, "ask_s": 0.028, "body_s": 2.26, "after_last_byte_s": 0.08, "MBps": 8.869}
+19 22:48:46.223 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.016, "ask_s": 0.244, "body_s": 2.4, "after_last_byte_s": 0.06, "MBps": 8.351}
+20 22:49:02.417 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.015, "ask_s": 0.222, "body_s": 2.35, "after_last_byte_s": 0.07, "MBps": 8.496}
+21 22:49:18.847 0 upload {"ok": true, "status": 200, "tcp": 0.006, "tls": 0.014, "ask_s": 0.038, "body_s": 2.77, "after_last_byte_s": 0.06, "MBps": 7.209}
+22 22:49:34.818 0 upload {"ok": true, "status": 200, "tcp": 0.004, "tls": 0.013, "ask_s": 0.238, "body_s": 2.23, "after_last_byte_s": 0.06, "MBps": 8.95}
+23 22:49:50.672 0 upload {"ok": true, "status": 200, "tcp": 0.006, "tls": 0.016, "ask_s": 0.237, "body_s": 2.13, "after_last_byte_s": 0.07, "MBps": 9.39}
+24 22:50:06.834 0 upload {"ok": true, "status": 200, "tcp": 0.005, "tls": 0.014, "ask_s": 0.119, "body_s": 2.69, "after_last_byte_s": 0.07, "MBps": 7.434}
+22:50:19.864 [radio] devourer [W] radio: stats cb=33452 crc=993 small=15332 filtered=17022 queued=65 drop=0 tx=269 failed=0 ba=0 ba_waited=0
+
+## 3. PC -> Mac，20 MB，逐步改动（airdrop_send.py 报告的 MiB/s）
+- tx1 按信号选速率，发送缓冲 32 KB
+- tx2 发送缓冲 256 KB，重传计时 1.5 s -> 0.3 s
+22:56:28.043 [radio] devourer [W] radio: sent (acknowledged/lost/repeats) base:100/9/75 mcs1:11/0/0 mcs3:16/14/121 mcs4:0/1/7 mcs5:6/0/0 mcs7:22025/402/7058
+- tx7 发送聚合
+23:07:44.701 [radio] devourer [W] radio: sent (acknowledged/lost/repeats) base:62/1/17 mcs3:7/3/26 mcs7:3141/398/3722; 9600 ms handing 46566 frames to the chip; 45378 in aggregates, window told 865 times
+- tx8 本机连接关 Nagle、长度与数据一次发出
+23:10:28.037 [radio] devourer [W] radio: sent (acknowledged/lost/repeats) base:46/3/38 mcs7:3025/418/3736; 9977 ms handing 46407 frames to the chip; 45380 in aggregates, window told 778 times
+- tx10 切信道前停发 24 TU（判断仍有误）
+23:13:26.547 [radio] devourer [W] radio: sent (acknowledged/lost/repeats) base:56/8/64 mcs4:1/0/0 mcs5:3/0/0 mcs7:2997/352/2770; 8099 ms handing 46018 frames to the chip; 45094 in aggregates, window told 581 times
+- tx11 数据只走主信道，切换前停发 16 TU
+23:14:34.822 [radio] devourer [W] radio: sent (acknowledged/lost/repeats) base:25/0/4 mcs7:2102/14/369; 5603 ms handing 41177 frames to the chip; 40581 in aggregates, window told 355 times
+各步速度：1.0/0.7 -> 1.8/1.8/1.6 -> 2.0/2.3/2.2 -> 2.2/2.7/2.9 -> 3.6/3.3/3.5 -> 4.7/6.8/6.5 MiB/s
+
+## 4. 丢帧与信道时隙（0 = 在 6 信道的时隙，其后每格 65.5 ms）
+改动前 tx10：
+ok 3317 [52, 13, 43, 79, 49, 38, 59, 122, 285, 403, 434, 374, 349, 349, 346, 320, 2]
+lost 388 [88, 145, 109, 36, 2, 1, 2, 0, 2, 1, 1, 1, 0, 0, 0, 0, 0]
+late back ms [3, 2, 2, 2, 3, 151, 133, 138, 108, 177, 2, 3, 2, 99, 692, 54, 164, 131, 2, 2]
+改动后 tx11：
+ok 2496 [15, 170, 169, 180, 157, 148, 170, 151, 166, 172, 179, 168, 176, 158, 168, 148, 1]
+lost 15 [13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+late back ms [2, 2, 1, 2, 3, 2, 2, 3, 4, 3, 2, 2, 3, 2, 2, 2, 2, 2, 3, 2]
+
+## 5. Mac -> PC，改动全部生效后，30 MB x 6
+8.784 / 8.979 / 9.544 / 9.834 / 8.927 / 9.967 MB/s；末字节后 0.08-0.15 s 应答
+23:15:29.290 [radio] devourer [W] radio: stats cb=147108 crc=172 small=15051 filtered=13765 queued=115016 drop=0 tx=16563 failed=0 ba=2 ba_waited=114 tx_fast=15449
+
+SHA-256 前 16 位两端一致（97f4417f062eeee6）。80 MHz 仍然收不到数据（3/3 超时），未采用。iPhone 未测。
