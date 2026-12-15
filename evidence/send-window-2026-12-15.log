@@ -1,0 +1,106 @@
+# 2026-12-15 托盘「发送文件」窗口实测（打包目录 dist/DropBridge，本机 RTL8821CU -> Mac 上的测试接收端 BENCH-MAC）
+
+## 托盘日志（supervisor.log）
+23:22:44.826 start chain root=D:\Program Files\DropBridge-source\dist\DropBridge args=149 40 chanseq=social join_us=400
+23:22:44.839 beacon: started pid 33344
+23:24:42.308 send: 2 file(s) to a Mac
+23:24:45.695 send: done, 20003328 bytes in 2.8 s
+23:25:03.553 send: 1 file(s) to a Mac
+23:25:08.338 send: cancelled  
+23:25:11.566 send: 1 file(s) to a Mac
+23:25:25.731 send: done, 100000256 bytes in 14.0 s
+23:25:38.021 received file (balloon): dropbridge-test-0-1.bin
+23:25:41.130 received file (balloon): dropbridge-test-1.bin
+23:25:54.832 refreshing the link: transfer finished
+23:25:55.180 link refreshed in 346 ms
+23:25:58.013 send: 1 file(s) to a Mac
+23:26:01.951 send: done, 20000256 bytes in 3.3 s
+23:26:03.164 send: 1 file(s) to a Mac
+23:26:07.620 received file (balloon): dropbridge-test-0-2.bin
+23:26:19.600 send: done, 100000256 bytes in 16.4 s
+23:26:19.826 refreshing the link: transfer finished
+23:26:20.255 link refreshed in 427 ms
+23:26:24.830 another device is the AWDL sync master: 32:d0:04:90:47:e0, self 5a:d8:7b:49:47:f6
+
+## 发送进程日志（send.log）
+23:24:42.925 2026-12-15 23:24:42,919 INFO accepted; sending 2 file(s), 19.1 MB
+23:24:44.922 2026-12-15 23:24:44,921 INFO sent 75% at 7.2 MB/s
+23:24:45.694 2026-12-15 23:24:45,693 INFO sent, at 6.9 MB/s
+23:25:04.939 2026-12-15 23:25:04,939 INFO accepted; sending 1 file(s), 95.4 MB
+23:25:06.941 2026-12-15 23:25:06,941 INFO sent 12% at 6.1 MB/s
+23:25:11.745 2026-12-15 23:25:11,745 INFO accepted; sending 1 file(s), 95.4 MB
+23:25:13.738 2026-12-15 23:25:13,738 INFO sent 12% at 6.0 MB/s
+23:25:15.764 2026-12-15 23:25:15,763 INFO sent 23% at 5.5 MB/s
+23:25:17.768 2026-12-15 23:25:17,768 INFO sent 38% at 6.2 MB/s
+23:25:19.783 2026-12-15 23:25:19,783 INFO sent 54% at 6.4 MB/s
+23:25:22.070 2026-12-15 23:25:22,068 INFO sent 72% at 6.7 MB/s
+23:25:24.076 2026-12-15 23:25:24,076 INFO sent 89% at 6.9 MB/s
+23:25:25.731 2026-12-15 23:25:25,730 INFO sent, at 6.8 MB/s
+23:25:58.658 2026-12-15 23:25:58,658 INFO accepted; sending 1 file(s), 19.1 MB
+23:26:00.660 2026-12-15 23:26:00,660 INFO sent 54% at 5.2 MB/s
+23:26:01.954 2026-12-15 23:26:01,951 INFO sent, at 5.8 MB/s
+23:26:03.241 2026-12-15 23:26:03,241 INFO accepted; sending 1 file(s), 95.4 MB
+23:26:05.246 2026-12-15 23:26:05,232 INFO sent 9% at 4.4 MB/s
+23:26:07.556 2026-12-15 23:26:07,556 INFO sent 21% at 4.8 MB/s
+23:26:09.550 2026-12-15 23:26:09,550 INFO sent 39% at 6.0 MB/s
+23:26:11.553 2026-12-15 23:26:11,553 INFO sent 53% at 6.1 MB/s
+23:26:13.563 2026-12-15 23:26:13,562 INFO sent 66% at 6.1 MB/s
+23:26:15.569 2026-12-15 23:26:15,569 INFO sent 76% at 5.9 MB/s
+23:26:17.640 2026-12-15 23:26:17,640 INFO sent 84% at 5.6 MB/s
+23:26:19.599 2026-12-15 23:26:19,599 INFO sent, at 5.8 MB/s
+
+## 窗口开着时从 Mac 接收
+9.321 / 10.100 MB/s；与 100 MB 发送同时进行时 5.774 MB/s
+
+## 双向长测：20 轮，每轮收、发各 20 MB，每三轮刷新一次链路：40/40 成功（in = MB/s，out = MiB/s）
+1 in  MBps": 6.179}
+1 out INFO sent, at 6.5 MB/s
+2 in  MBps": 7.284}
+2 out INFO sent, at 7.2 MB/s
+3 in  MBps": 9.535}
+3 out INFO sent, at 6.7 MB/s
+3 refreshed
+4 in  MBps": 8.062}
+4 out INFO sent, at 4.6 MB/s
+5 in  MBps": 9.324}
+5 out INFO sent, at 6.8 MB/s
+6 in  MBps": 8.721}
+6 out INFO sent, at 6.6 MB/s
+6 refreshed
+7 in  MBps": 8.601}
+7 out INFO sent, at 5.8 MB/s
+8 in  MBps": 9.359}
+8 out INFO sent, at 5.3 MB/s
+9 in  MBps": 6.797}
+9 out INFO sent, at 6.7 MB/s
+9 refreshed
+10 in  MBps": 7.908}
+10 out INFO sent, at 4.7 MB/s
+11 in  MBps": 6.672}
+11 out INFO sent, at 5.1 MB/s
+12 in  MBps": 7.178}
+12 out INFO sent, at 7.1 MB/s
+12 refreshed
+13 in  MBps": 8.563}
+13 out INFO sent, at 7.1 MB/s
+14 in  MBps": 10.014}
+14 out INFO sent, at 5.6 MB/s
+15 in  MBps": 6.93}
+15 out INFO sent, at 6.6 MB/s
+15 refreshed
+16 in  MBps": 9.972}
+16 out INFO sent, at 6.5 MB/s
+17 in  MBps": 8.477}
+17 out INFO sent, at 6.4 MB/s
+18 in  MBps": 8.238}
+18 out INFO sent, at 5.2 MB/s
+18 refreshed
+19 in  MBps": 8.654}
+19 out INFO sent, at 6.2 MB/s
+20 in  MBps": 8.855}
+20 out INFO sent, at 6.1 MB/s
+23:22:25.690 [radio] devourer [W] radio: stats cb=94098 crc=436 small=32504 filtered=25382 queued=32626 drop=0 tx=34853 failed=0 ba=3 ba_waited=99 tx_fast=33868
+
+[exited with code 0]
+
+两端 SHA-256 一致；中文文件名正确。接收端是测试程序，不是系统自带的隔空投送：苹果设备的弹窗和证书判断未测，iPhone 未测。

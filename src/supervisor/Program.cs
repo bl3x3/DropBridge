@@ -444,8 +444,8 @@ internal sealed class Supervisor
     private readonly int _width;
     public readonly string ChannelSequence;
     public readonly bool TcpMerge;
-    // Opt-in PC -> phone: netd then also listens on 127.0.0.1:8772.
-    public static bool AllowSend;
+    // PC -> Apple devices: netd also listens on 127.0.0.1:8772 (--no-send: not).
+    public static bool AllowSend = true;
     // Receive spatial streams advertised by awdld. The RTL8821CU is 1T1R, so 1
     // is the honest value; --streams 2 exists only to A/B whether the extra
     // advertisement changes what the phone transmits (it is not a fix).
@@ -453,8 +453,8 @@ internal sealed class Supervisor
     public string RadioArguments { get { return _channel + " " + _width; } }
     // RTL8821CU is 1T1R; announcing a second receive stream exceeds the hardware.
     public string AwdldArguments { get { return "-c " + _channel + " -s " + AwdldStreams + " -j " + (TcpMerge ? "400" : "0") + " -v"; } }
-    // 20 MHz is the default: measured 202 KB/s against 40 MHz's 190 KB/s after a
-    // cold start, and 40 MHz has a degraded mode that needs a USB replug to clear.
+    // 40 MHz: 8-10 MB/s against 4.5-4.9 at 20 MHz (Mac, 2026-12-15). Nothing
+    // arrives at 80 MHz.
     public string BandText { get { return "ch" + _channel + " / " + _width + " MHz"; } }
     private readonly string _root;
     private readonly string _backend;
@@ -788,7 +788,7 @@ internal sealed class Supervisor
         foreach (string path in new[]
                  {
                      RadioPath(), BridgePath(), NetdPath(), AwdldPath(),
-                     ReceiverPath(), PythonPath(),
+                     ReceiverPath(), SendScriptPath(), PythonPath(),
                  })
         {
             if (!File.Exists(path)) missing.Add(path);
@@ -849,6 +849,18 @@ internal sealed class Supervisor
         text.Append('"');
         return text.ToString();
     }
+
+    /// <summary>Another program holds the sending proxy's port.</summary>
+    public volatile bool SendBlocked;
+
+    /// <summary>Starts the sending process of the send window.</summary>
+    public SendEngine NewSendEngine(Action<Dictionary<string, object>> handler)
+    {
+        return new SendEngine(PythonPath(), SendScriptPath(), Path.Combine(_data, "keys"),
+            Prefs.DeviceName, delegate(string line) { _log.Write("send", line); }, handler);
+    }
+
+    private string SendScriptPath() { return Path.Combine(_backend, "airdrop", "sending.py"); }
 
     private Child NewReceiver()
     {
@@ -1199,7 +1211,11 @@ internal sealed class Supervisor
                 { "AWDL_NETD_MDNS_PROXY", "1" },
                 { "AWDL_NETD_ADDR_FILE", AddressFile() },
                 { "AWDL_NETD_OUTBOUND", AllowSend ? "8772" : null },
-            }, _root, "waiting for awdld", _log);
+            }, _root, "waiting for awdld", _log, delegate(string line)
+            {
+                if (line.Contains("outbound proxy cannot listen")) SendBlocked = true;
+                else if (line.Contains("outbound proxy on ")) SendBlocked = false;
+            });
         // As the AWDL sync master the phone keeps its data in our 149 MHz slots
         // and throughput roughly doubles; as a slave it only uses ~2/16 slots.
         var awdld = new Child("awdld", AwdldPath(), AwdldArguments, AwdldEnvironment(),
@@ -2012,6 +2028,8 @@ internal sealed class TrayApp : ApplicationContext
     private ToolStripMenuItem _nameItem;
     private ToolStripMenuItem _stillCopyItem;
     private ToolStripMenuItem _folderItem;
+    private ToolStripMenuItem _sendToItem;
+    private SendWindow _sendWindow;
     private string _beaconLog;
     private readonly Settings _prefs;
 
@@ -2027,11 +2045,17 @@ internal sealed class TrayApp : ApplicationContext
         _ui = SynchronizationContext.Current as WindowsFormsSynchronizationContext;
         _status = new ToolStripMenuItem("状态：启动中…") { Enabled = false };
         menu.Items.Add(_status);
+        if (Supervisor.AllowSend)
+        {
+            menu.Items.Add(new ToolStripMenuItem("发送文件…", null, delegate { OpenSendWindow(null); })
+            { ToolTipText = "把文件发到附近的 iPhone、iPad 或 Mac" });
+        }
         menu.Items.Add(new ToolStripMenuItem("打开接收文件夹", null,
             delegate { OpenFolder(_supervisor.ReceivedDirectory); }));
         _folderItem = new ToolStripMenuItem("接收文件夹：" + ShortPath(_supervisor.ReceivedDirectory) + "…", null,
             delegate { ChooseReceivedFolder(); }) { ToolTipText = "选择收到的文件保存到哪个目录；改完立即生效并记住" };
-        menu.Items.Add(_folderItem);        menu.Items.Add(new ToolStripMenuItem("打开日志", null,
+        menu.Items.Add(_folderItem);
+        menu.Items.Add(new ToolStripMenuItem("打开日志", null,
             delegate { OpenFolder(_supervisor.LogDirectory); }));
         menu.Items.Add(new ToolStripMenuItem("复制诊断信息", null,
             delegate { CopyDiagnostics(); }));
@@ -2039,6 +2063,15 @@ internal sealed class TrayApp : ApplicationContext
         _autostart = new ToolStripMenuItem("开机自启", null,
             delegate { ToggleAutostart(); }) { Checked = AutostartEnabled() };
         menu.Items.Add(_autostart);
+        if (Supervisor.AllowSend)
+        {
+            _sendToItem = new ToolStripMenuItem("添加到右键「发送到」菜单", null, delegate { ToggleSendTo(); })
+            {
+                Checked = SendToShortcut.Exists(),
+                ToolTipText = "在资源管理器里右键文件 → 发送到 → DropBridge（Windows 11 要先点「显示更多选项」）",
+            };
+            menu.Items.Add(_sendToItem);
+        }
         menu.Items.Add(new ToolStripMenuItem("安装驱动（首次使用）", null,
             delegate { InstallDriver(); }));
         _nameItem = new ToolStripMenuItem("设备名称：" + _prefs.DeviceName + "…", null,
@@ -2126,7 +2159,7 @@ internal sealed class TrayApp : ApplicationContext
             CheckBeacon();
             CheckRefreshAfterTransfer();
             CheckCard();
-            if (_supervisor.Uploading) KeepAwake();
+            if (_supervisor.Uploading || Sending) KeepAwake();
         };
         _watchdog.Start();
 
@@ -2287,8 +2320,76 @@ internal sealed class TrayApp : ApplicationContext
         });
     }
 
+    private bool Sending { get { return _sendWindow != null && _sendWindow.Busy; } }
+
+    /* PC -> iPhone/iPad/Mac. The window is made anew each time: its process
+     * looks for receivers only while it is open. */
+    private void OpenSendWindow(List<string> files)
+    {
+        if (_exiting) return;
+        if (_sendWindow == null)
+        {
+            _sendWindow = new SendWindow(
+                delegate(SendWindow window)
+                {
+                    return _supervisor.NewSendEngine(delegate(Dictionary<string, object> said)
+                    {
+                        Ui(delegate { window.Heard(said); });
+                    });
+                },
+                SendProblem, LogLine, AppIcon());
+            _sendWindow.FormClosed += delegate
+            {
+                _sendWindow = null;
+                if (!_beaconWanted) StopBeacon();
+            };
+            // Apple devices answer only once the Bluetooth advertisement has
+            // woken them, so it runs while the window is open even if it is
+            // switched off for receiving.
+            _beaconNextTryUtc = DateTime.MinValue;
+            StartBeacon();
+            _sendWindow.Show();
+        }
+        if (_sendWindow.WindowState == FormWindowState.Minimized) _sendWindow.WindowState = FormWindowState.Normal;
+        _sendWindow.Activate();
+        _sendWindow.AddFiles(files);
+    }
+
+    private string SendProblem()
+    {
+        if (_supervisor.SendBlocked)
+            return "现在发不了：本机端口 8772 被别的程序占用。关掉那个程序后，点托盘菜单「刷新连接」。";
+        if (_supervisor.Running || ChangeInProgress) return null;
+        return "现在发不了：后端没有运行。请看托盘菜单第一行的状态。";
+    }
+
+    private void ToggleSendTo()
+    {
+        string error;
+        bool add = !_sendToItem.Checked;
+        if (!SendToShortcut.Set(add, out error))
+        {
+            LogLine("send-to shortcut: " + error);
+            _icon.ShowBalloonTip(5000, _icon.Text, "没有改成：" + error, ToolTipIcon.Warning);
+        }
+        _sendToItem.Checked = SendToShortcut.Exists();
+    }
+
+    /* A request from another instance of this program: the toast button's
+     * dropbridge:// link, or files for the send window. */
+    private void HandleActivation(string request)
+    {
+        if (request.StartsWith(Activation.SendPrefix, StringComparison.Ordinal))
+        {
+            if (Supervisor.AllowSend)
+                OpenSendWindow(SendText.Split(request.Substring(Activation.SendPrefix.Length)));
+            return;
+        }
+        HandleCopy(request);
+    }
+
     /* Q62: the toast button launched us with dropbridge://copy?file=... */
-    private void HandleActivation(string uri)
+    private void HandleCopy(string uri)
     {
         string file = Activation.FileFromUri(uri);
         if (string.IsNullOrEmpty(file))
@@ -2496,9 +2597,11 @@ internal sealed class TrayApp : ApplicationContext
         return null;
     }
 
+    private bool BeaconNeeded { get { return _beaconWanted || _sendWindow != null; } }
+
     private void StartBeacon()
     {
-        if (!_beaconWanted || _beacon != null) return;
+        if (!BeaconNeeded || _beacon != null) return;
         string script = BeaconScript();
         if (script == null)
         {
@@ -2568,7 +2671,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void CheckBeacon()
     {
-        if (!_beaconWanted) return;
+        if (!BeaconNeeded) return;
         if (_beacon != null && !_beacon.HasExited) return;
         if (_beacon != null)
         {
@@ -2627,7 +2730,7 @@ internal sealed class TrayApp : ApplicationContext
             }
             else
             {
-                StopBeacon();
+                if (!BeaconNeeded) StopBeacon();
                 _icon.ShowBalloonTip(4000, _icon.Text, "蓝牙 beacon 已关闭（手机可能看不到本机，直到你打开隔空投送面板）。", ToolTipIcon.Warning);
             }
         }
@@ -2718,7 +2821,7 @@ internal sealed class TrayApp : ApplicationContext
         if (!_prefs.RefreshAfterTransfer && !_slowTransfer) return;
         DateTime ended = _supervisor.TransferEndUtc;
         if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
-        if (_supervisor.Uploading) return;
+        if (_supervisor.Uploading || Sending) return;
         DateTime last = _supervisor.TransferActivityUtc;
         if (last < ended) last = ended;
         if ((DateTime.UtcNow - last).TotalSeconds < RefreshQuietSeconds) return;
@@ -3664,6 +3767,7 @@ internal sealed class TrayApp : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         _icon.Visible = false;
+        if (_sendWindow != null) _sendWindow.Dispose();
         StopBeacon();
         var worker = new Thread(delegate()
         {
@@ -4057,6 +4161,9 @@ internal static class AppIdentity
 internal static class Activation
 {
     public const string Scheme = "dropbridge://";
+    // Files for the send window (SendText.Join). Only over the pipe: a link in
+    // a web page starts with the scheme and can never get here.
+    public const string SendPrefix = "send:";
     private const string PipeName = "DropBridge.Activate";
 
     public static bool IsActivation(string value)
@@ -4299,6 +4406,17 @@ internal static class Program
             args = new string[0];
         }
 
+        // The "Send to" shortcut: Explorer adds the files after the switch.
+        if (args.Length > 0 && args[0] == "--send")
+        {
+            var files = new List<string>();
+            for (int index = 1; index < args.Length; index++) files.Add(Path.GetFullPath(args[index]));
+            string request = Activation.SendPrefix + SendText.Join(files);
+            if (Activation.Send(request)) return 0;
+            PendingActivation = request;
+            args = new string[0];
+        }
+
         string rootArgument = null;
         string output = null;
         bool check = false;
@@ -4309,7 +4427,7 @@ internal static class Program
         int width = 40;
         string channelSequence = "social";
         bool tcpMerge = true;
-        bool allowSend = false;
+        bool allowSend = true;
         int streams = 1;
         string dataArgument = null;
         for (int index = 0; index < args.Length; index++)
@@ -4348,8 +4466,11 @@ internal static class Program
                 case "--no-tcp-merge":
                     tcpMerge = false;
                     break;
-                case "--allow-send":
+                case "--allow-send": // the default since 2026-12-15
                     allowSend = true;
+                    break;
+                case "--no-send":
+                    allowSend = false;
                     break;
                 case "--streams":
                     // Diagnostic A/B of what awdld advertises; 1 is the honest
@@ -4439,7 +4560,7 @@ internal static class Program
         string[] knownSwitches =
         {
             "--root", "--data", "--check", "--out", "--smoke", "--auto-exit",
-            "--channel", "--width", "--chanseq", "--no-tcp-merge", "--allow-send",
+            "--channel", "--width", "--chanseq", "--no-tcp-merge", "--allow-send", "--no-send",
             "--autostart-on", "--autostart-off", "--install-driver", "--streams",
             "--reserve-ports", "--hide-driver-update",
         };

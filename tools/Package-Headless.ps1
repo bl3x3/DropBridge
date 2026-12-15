@@ -67,6 +67,8 @@ if (Test-Path $pth) {
 }
 
 Copy-Item (Join-Path $airdrop '*.py') (Join-Path $stage 'backend\airdrop') -Force
+# The tray's send window runs this one; it uses the modules beside it.
+Copy-Item (Join-Path $root 'src\sender\sending.py') (Join-Path $stage 'backend\airdrop') -Force
 
 # Same extras as Package-Distributable.ps1. The self-extractor passes
 # --root app\<build>, so the tray looks for <root>\backend\beacon.ps1 and

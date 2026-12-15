@@ -82,6 +82,8 @@ if (Test-Path $pth) {
 }
 
 Copy-Item (Join-Path $airdrop '*.py') (Join-Path $stage 'backend\airdrop') -Force
+# The tray's send window runs this one; it uses the modules beside it.
+Copy-Item (Join-Path $root 'src\sender\sending.py') (Join-Path $stage 'backend\airdrop') -Force
 
 # Bluetooth beacon: keeps iPhone AWDL awake so the tray stays discoverable even
 # when the phone's share sheet is closed (MIT, upstream winawdl).
