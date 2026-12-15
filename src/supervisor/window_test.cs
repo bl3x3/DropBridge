@@ -59,6 +59,8 @@ internal static class WindowTest
         {
             if (args.Length > 0) _output = Directory.CreateDirectory(args[0]).FullName;
             SendView();
+            NameView();
+            MenuView();
             if (Array.IndexOf(args, "--host") >= 0) HostView();
             return 0;
         }
@@ -67,6 +69,67 @@ internal static class WindowTest
             Console.Error.WriteLine(ex);
             return 1;
         }
+    }
+
+    private static void NameView()
+    {
+        var window = new DeviceNameDialog("DropBridge");
+        var name = (TextBox)window.View.FindName("DeviceName");
+        var save = (Button)window.View.FindName("Save");
+        window.ApplyTheme(false);
+        name.Text = "客厅的电脑";
+        Require(save.IsEnabled && window.Value == name.Text, "valid device name");
+        Render(window, "rename", 1.5);
+        window.ApplyTheme(true);
+        foreach (string invalid in new[] { " ", "...", "bad/name", new string('a', 64), "a\u200bb" })
+        {
+            name.Text = invalid;
+            Require(!save.IsEnabled && window.Value == null, "invalid device name");
+        }
+        Render(window, "invalid", 1.5);
+        name.Text = "  一台电脑.  ";
+        Require(save.IsEnabled && window.Value == "一台电脑", "normalised device name");
+        window.Close();
+        Console.WriteLine("PASS: device name dialog validation and themes");
+    }
+
+    private static void CaptureMenu(System.Windows.Forms.ToolStrip menu, string name)
+    {
+        menu.PerformLayout();
+        menu.Size = menu.GetPreferredSize(System.Drawing.Size.Empty);
+        Require(menu.Width > 100 && menu.Height > 60, "menu size: " + menu.Size);
+        using (var bitmap = new System.Drawing.Bitmap(menu.Width, menu.Height))
+        {
+            menu.DrawToBitmap(bitmap, new System.Drawing.Rectangle(System.Drawing.Point.Empty, menu.Size));
+            if (_output != null) bitmap.Save(Path.Combine(_output, name + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
+
+    private static void MenuView()
+    {
+        using (var tray = new TrayMenu(false))
+        {
+            Require(!tray.Items.Contains(tray.Send) && !tray.Preferences.DropDownItems.Contains(tray.SendTo),
+                "receive-only mode");
+        }
+        using (var tray = new TrayMenu(true))
+        {
+            Require(tray.Items.Contains(tray.Send) && tray.Preferences.DropDownItems.Contains(tray.SendTo) &&
+                    tray.Maintenance.DropDownItems.Contains(tray.Driver), "menu groups");
+            tray.Startup.Checked = tray.Beacon.Checked = true;
+            tray.Status.Text = "状态：运行中（80 MHz）";
+            TrayMenu.SetValue(tray.NameItem, "设备名称", "A&B 的电脑");
+            string path = @"D:\Documents\DropBridge\received";
+            TrayMenu.SetValue(tray.Folder, "接收文件夹", path);
+            Require(tray.Folder.ToolTipText == path && tray.Folder.Text.EndsWith("received") &&
+                    tray.NameItem.Text.Contains("&&"), "menu label escaping");
+            tray.SetAppearance(false);
+            CaptureMenu(tray, "tray");
+            tray.SetAppearance(true);
+            CaptureMenu(tray.Preferences.DropDown, "preferences");
+            CaptureMenu(tray.Maintenance.DropDown, "maintenance");
+        }
+        Console.WriteLine("PASS: tray menu layout, settings, maintenance and receive-only mode");
     }
 
     // Optional integration check with an actual HWND and the tray's message
@@ -93,6 +156,13 @@ internal static class WindowTest
             Require(engine.Last != null && engine.Disposed, "host lifecycle");
             Console.WriteLine("PASS: WinForms loop and WPF window lifetime");
         }
+        var dialog = new DeviceNameDialog("DropBridge") { ShowInTaskbar = false, Opacity = 0 };
+        dialog.ContentRendered += delegate {
+            ((TextBox)dialog.View.FindName("DeviceName")).Text = "书房的电脑";
+            Click((Button)dialog.View.FindName("Save"));
+        };
+        Require(dialog.ShowDialog() == true && dialog.Value == "书房的电脑", "modal save");
+        Console.WriteLine("PASS: modal name dialog result (no settings written)");
     }
 
     private static void SendView()

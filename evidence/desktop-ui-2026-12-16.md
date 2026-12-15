@@ -10,3 +10,13 @@
 - `./build/supervisor/Release/window_test.exe ./build/supervisor/Release/views --host` 通过。WinForms 消息循环中实际创建并关闭隐藏的 WPF 窗口，报告 572 × 590、144 DPI。没有测试跨显示器拖动、系统文件选择器、实际剪贴板或资源管理器拖放。
 
 本次没有启动无线后端、修改驱动或系统网络，也没有和 Apple 设备传输文件。历史上游或真机结果不用于这次验收。
+
+## Q82 托盘和设备名称
+
+2026-12-16 01:48–01:52（UTC+8），Windows 本机。
+
+- 托盘保留发送、打开接收文件夹、刷新连接和重启操作，设置及维护分组显示。设备名称对话框复用发送窗口的内嵌样式和现有名称校验。更新了包内 README。
+- `./tools/Build-Supervisor.ps1 -Test` 通过。新增菜单分组、只接收模式、长路径和特殊字符、改名验证及明暗主题检查。离屏预览修正了状态点颜色与菜单文字对齐。没有在真实托盘中执行更改设置或驱动的菜单项。
+- `./build/supervisor/Release/window_test.exe ./build/supervisor/Release/views --host` 通过。144 DPI 隐藏窗口完成加载和关闭，独立模态框返回修改后的设备名称。未保存到用户配置。
+- 独立输出 `dist/DropBridge-UI/DropBridge/` 和 `dist/DropBridge-UI.zip`。复用本地 01:48:57 生成的后端，主程序用当前工作区编译，包含本地已有的频宽和恢复逻辑。后端哈希与原包清单一致，驱动包目录校验、目录和解压副本的 `DropBridge.exe --check` 均通过。未包含用户 data，未覆盖安装目录。
+- ZIP 共 22,222,774 字节，SHA-256 为 `a0598f1b9606e77a34754c4d4e402d6817edfe5384ee8088e2d3e3172ace1ec7`。这是本机内部测试包，未验收真实无线传输或干净系统安装。

@@ -1895,60 +1895,6 @@ internal static class TrayIcons
     }
 }
 
-/* Q60: small modal used by the tray's "设备名称…" entry. The validation mirrors
- * Settings.CleanName(), which in turn mirrors the receiver's valid_name(). */
-internal sealed class DeviceNameDialog : Form
-{
-    public string Value { get; private set; }
-
-    public DeviceNameDialog(string current)
-    {
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "设备名称";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        StartPosition = FormStartPosition.CenterScreen;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ClientSize = new Size(400, 132);
-        var label = new Label
-        {
-            Text = "iPhone 隔空投送里显示的名称（1–63 个字符）：",
-            AutoSize = true,
-            Location = new Point(12, 12),
-        };
-        var box = new TextBox { Text = current ?? string.Empty, Location = new Point(12, 40), Width = 372 };
-        var ok = new Button { Text = "保存", Location = new Point(220, 84), Width = 80 };
-        var cancel = new Button
-        {
-            Text = "取消",
-            DialogResult = DialogResult.Cancel,
-            Location = new Point(310, 84),
-            Width = 80,
-        };
-        ok.Click += delegate
-        {
-            string clean = Settings.CleanName(box.Text);
-            if (clean == null)
-            {
-                MessageBox.Show(this,
-                    "名称需要 1–63 个字符，且不能包含 \\ / : * ? \" < > | 或控制字符。",
-                    "设备名称", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            Value = clean;
-            DialogResult = DialogResult.OK;
-        };
-        AcceptButton = ok;
-        CancelButton = cancel;
-        Controls.Add(label);
-        Controls.Add(box);
-        Controls.Add(ok);
-        Controls.Add(cancel);
-        ActiveControl = box;
-        box.SelectAll();
-    }
-}
-
 internal sealed class TrayApp : ApplicationContext
 {
     private readonly Supervisor _supervisor;
@@ -2018,68 +1964,48 @@ internal sealed class TrayApp : ApplicationContext
     {
         _supervisor = supervisor;
         _prefs = supervisor.Prefs;
-        var menu = new ContextMenuStrip();
+        var menu = new TrayMenu(Supervisor.AllowSend);
         // Creating the first control installs the WinForms context on this
-        // thread. Take it now: StartBackends() below may finish (e.g. "missing
-        // files") before Application.Idle fires, and Ui() used to drop that
-        // result and its retry. Posts made now run once the message loop starts.
+        // thread. Capture it before StartBackends can report an early failure.
         _ui = SynchronizationContext.Current as WindowsFormsSynchronizationContext;
-        _status = new ToolStripMenuItem("状态：启动中…") { Enabled = false };
-        menu.Items.Add(_status);
-        if (Supervisor.AllowSend)
-        {
-            menu.Items.Add(new ToolStripMenuItem("发送文件…", null, delegate { OpenSendWindow(null); })
-            { ToolTipText = "把文件发到附近的 iPhone、iPad 或 Mac" });
-        }
-        menu.Items.Add(new ToolStripMenuItem("打开接收文件夹", null,
-            delegate { OpenFolder(_supervisor.ReceivedDirectory); }));
-        _folderItem = new ToolStripMenuItem("接收文件夹：" + ShortPath(_supervisor.ReceivedDirectory) + "…", null,
-            delegate { ChooseReceivedFolder(); }) { ToolTipText = "选择收到的文件保存到哪个目录；改完立即生效并记住" };
-        menu.Items.Add(_folderItem);
-        menu.Items.Add(new ToolStripMenuItem("打开日志", null,
-            delegate { OpenFolder(_supervisor.LogDirectory); }));
-        menu.Items.Add(new ToolStripMenuItem("复制诊断信息", null,
-            delegate { CopyDiagnostics(); }));
+        _status = menu.Status;
+        menu.Send.Click += delegate { OpenSendWindow(null); };
+        menu.Received.Click += delegate { OpenFolder(_supervisor.ReceivedDirectory); };
+        _folderItem = menu.Folder;
+        TrayMenu.SetValue(_folderItem, "接收文件夹", _supervisor.ReceivedDirectory);
+        _folderItem.Click += delegate { ChooseReceivedFolder(); };
+        _nameItem = menu.NameItem;
+        TrayMenu.SetValue(_nameItem, "设备名称", _prefs.DeviceName);
+        _nameItem.Click += delegate { RenameDevice(); };
+
         RepairMovedAutostart();
-        _autostart = new ToolStripMenuItem("开机自启", null,
-            delegate { ToggleAutostart(); }) { Checked = AutostartEnabled() };
-        menu.Items.Add(_autostart);
+        _autostart = menu.Startup;
+        _autostart.Checked = AutostartEnabled();
+        _autostart.Click += delegate { ToggleAutostart(); };
         if (Supervisor.AllowSend)
         {
-            _sendToItem = new ToolStripMenuItem("添加到右键「发送到」菜单", null, delegate { ToggleSendTo(); })
-            {
-                Checked = SendToShortcut.Exists(),
-                ToolTipText = "在资源管理器里右键文件 → 发送到 → DropBridge（Windows 11 要先点「显示更多选项」）",
-            };
-            menu.Items.Add(_sendToItem);
+            _sendToItem = menu.SendTo;
+            _sendToItem.Checked = SendToShortcut.Exists();
+            _sendToItem.Click += delegate { ToggleSendTo(); };
         }
-        menu.Items.Add(new ToolStripMenuItem("安装驱动（首次使用）", null,
-            delegate { InstallDriver(); }));
-        _nameItem = new ToolStripMenuItem("设备名称：" + _prefs.DeviceName + "…", null,
-            delegate { RenameDevice(); }) { ToolTipText = "iPhone 隔空投送里显示的名字；改完立即生效并记住" };
-        menu.Items.Add(_nameItem);
-        menu.Items.Add(new ToolStripMenuItem("清理通知注册信息", null,
-            delegate { RemoveRegistration(); }) { ToolTipText = "删掉开始菜单快捷方式与 dropbridge:// 协议（取消后系统通知里的按钮不再可用）" });
         _beaconWanted = _prefs.Beacon;
-        _beaconItem = new ToolStripMenuItem("蓝牙 beacon（帮 iPhone 发现这台电脑）", null,
-            delegate { ToggleBeacon(); }) { Checked = _beaconWanted, ToolTipText = "周期性发送 Apple 的 AirDrop 蓝牙广播，让 iPhone 的 AWDL 保持唤醒；关掉后手机可能看不到本机" };
-        menu.Items.Add(_beaconItem);
-        _stillCopyItem = new ToolStripMenuItem("为实况图生成单图副本", null,
-            delegate { ToggleStillCopy(); }) { Checked = _prefs.StillCopy, ToolTipText = "收到实况照片（HEIC/实况 JPG + MOV）时，在同目录生成一份 -still.jpg 静图，Windows 上直接可看" };
-        menu.Items.Add(_stillCopyItem);
-        _refreshItem = new ToolStripMenuItem("传完自动刷新连接", null,
-            delegate { ToggleRefreshAfterTransfer(); })
-        {
-            Checked = _prefs.RefreshAfterTransfer,
-            ToolTipText = "每次收完文件约 10 秒后在后台刷新一次连接（不到 1 秒），避免手机传一次后看不到本机",
-        };
-        menu.Items.Add(_refreshItem);
-        menu.Items.Add(new ToolStripMenuItem("刷新连接（约 1 秒）", null,
-            delegate { RequestLinkRefresh("asked from the menu", true); })
-        { ToolTipText = "手机看不到本机时先点这个；不重新初始化网卡" });
-        menu.Items.Add(new ToolStripMenuItem("重新启动后端（约 10 秒）", null, delegate { StartBackends(); })
-        { ToolTipText = "连同网卡一起重新初始化" });
-        menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { Exit(); }));
+        _beaconItem = menu.Beacon;
+        _beaconItem.Checked = _beaconWanted;
+        _beaconItem.Click += delegate { ToggleBeacon(); };
+        _stillCopyItem = menu.StillCopy;
+        _stillCopyItem.Checked = _prefs.StillCopy;
+        _stillCopyItem.Click += delegate { ToggleStillCopy(); };
+        _refreshItem = menu.AutoRefresh;
+        _refreshItem.Checked = _prefs.RefreshAfterTransfer;
+        _refreshItem.Click += delegate { ToggleRefreshAfterTransfer(); };
+
+        menu.RefreshLink.Click += delegate { RequestLinkRefresh("asked from the menu", true); };
+        menu.Restart.Click += delegate { StartBackends(); };
+        menu.Logs.Click += delegate { OpenFolder(_supervisor.LogDirectory); };
+        menu.Diagnostics.Click += delegate { CopyDiagnostics(); };
+        menu.Driver.Click += delegate { InstallDriver(); };
+        menu.Unregister.Click += delegate { RemoveRegistration(); };
+        menu.Quit.Click += delegate { Exit(); };
 
         _taskbarLight = TrayIcons.TaskbarIsLight();
         _trayPixels = TrayIcons.SmallIconPixels();
@@ -2930,7 +2856,7 @@ internal sealed class TrayApp : ApplicationContext
                             return;
                         }
                         // Saved: the setting is live even if the restart failed.
-                        _folderItem.Text = "接收文件夹：" + ShortPath(_supervisor.ReceivedDirectory) + "…";
+                        TrayMenu.SetValue(_folderItem, "接收文件夹", _supervisor.ReceivedDirectory);
                         if (error != null)
                         {
                             MessageBox.Show(error, "接收文件夹",
@@ -2988,49 +2914,33 @@ internal sealed class TrayApp : ApplicationContext
         return true;
     }
 
-    private static string ShortPath(string path)
-    {
-        if (string.IsNullOrEmpty(path)) return "";
-        if (path.Length <= 42) return path;
-        string leaf = Path.GetFileName(path.TrimEnd('\\'));
-        if (string.IsNullOrEmpty(leaf)) leaf = path;
-        string root = Path.GetPathRoot(path) ?? "";
-        string shortened = root + "…\\" + leaf;
-        return shortened.Length <= 42 ? shortened : "…\\" + leaf;
-    }
-
-    /* Q62: the receiver reads {"do": "set", "name": ...} from stdin, so the new
-     * name is announced without restarting the radio (~40 s). The choice is
-     * written to data\settings.ini and reused on the next start. */
     private void RenameDevice()
     {
         string current = _prefs.DeviceName;
-        using (var dialog = new DeviceNameDialog(current))
-        {
-            if (dialog.ShowDialog() != DialogResult.OK) return;
-            string name = dialog.Value;
-            if (name == current) return;
-            if (!RunReceiverChange(delegate
-                {
-                    string error;
-                    bool live = _supervisor.RenameReceiver(name, out error);
-                    Ui(delegate
-                    {
-                        // RenameReceiver has already saved the name.
-                        _nameItem.Text = "设备名称：" + name + "…";
-                        _icon.Text = name;
-                        AppIdentity.Ensure(name);
-                        _supervisor.Log("device name " + current + " -> " + name +
-                                        (live ? " (applied live)" : " (receiver restart needed: " + error + ")"));
-                        _icon.ShowBalloonTip(4000, _icon.Text,
-                            live ? "接收端名称已改为：" + name : "名称已保存，接收端下次启动时生效。",
-                            ToolTipIcon.Info);
-                    });
-                }))
+        var dialog = new DeviceNameDialog(current);
+        if (dialog.ShowDialog() != true) return;
+        string name = dialog.Value;
+        if (name == current) return;
+        if (!RunReceiverChange(delegate
             {
-                MessageBox.Show("后端正在启动或重启，请稍后再试。", "设备名称",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
+                string error;
+                bool live = _supervisor.RenameReceiver(name, out error);
+                Ui(delegate
+                {
+                    // RenameReceiver has already saved the name.
+                    TrayMenu.SetValue(_nameItem, "设备名称", name);
+                    _icon.Text = name;
+                    AppIdentity.Ensure(name);
+                    _supervisor.Log("device name " + current + " -> " + name +
+                                    (live ? " (applied live)" : " (receiver restart needed: " + error + ")"));
+                    _icon.ShowBalloonTip(4000, _icon.Text,
+                        live ? "接收端名称已改为：" + name : "名称已保存，接收端下次启动时生效。",
+                        ToolTipIcon.Info);
+                });
+            }))
+        {
+            MessageBox.Show("后端正在启动或重启，请稍后再试。", "设备名称",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
     }
 
@@ -3050,7 +2960,7 @@ internal sealed class TrayApp : ApplicationContext
             _autostart.Checked = true;
             File.WriteAllText(marker, DateTime.Now.ToString("o"), Encoding.UTF8);
             _icon.ShowBalloonTip(6000, _icon.Text,
-                "已设为开机自启：以后登录就在托盘里等着收文件。想关掉：右键图标 → 开机自启。",
+                "已开启开机自启。要关闭，请右键托盘图标，选择「设置」→「开机自启」。",
                 ToolTipIcon.Info);
         }
         catch
@@ -3097,7 +3007,7 @@ internal sealed class TrayApp : ApplicationContext
             DialogResult answer = MessageBox.Show(
                 "网卡的 Wi-Fi 接口现在没有用 WinUSB 驱动（第一次使用，或者 Windows 更新把它换回了 Realtek 自己的驱动），DropBridge 因此找不到网卡。\n\n" +
                 "点「是」后 Windows 会弹一次管理员确认，把它换回 WinUSB，并让 Windows 更新以后不再自动换回去。完成后会自动启动。\n" +
-                "如果不想现在做，可以从托盘菜单选「安装驱动（首次使用）」。",
+                "稍后也可以在托盘菜单的「诊断与维护」中选择「安装驱动（首次使用）」。",
                 "DropBridge 需要安装驱动", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
             if (answer == DialogResult.Yes)
             {
@@ -3106,7 +3016,7 @@ internal sealed class TrayApp : ApplicationContext
             else
             {
                 _icon.ShowBalloonTip(8000, _icon.Text,
-                    "后端没有启动：网卡驱动还不对。想修复时点托盘菜单「安装驱动（首次使用）」。",
+                    "网卡驱动不匹配，后端未启动。请在托盘菜单中选择「诊断与维护」→「安装驱动（首次使用）」。",
                     ToolTipIcon.Warning);
             }
         }
@@ -3785,7 +3695,7 @@ internal sealed class Settings
 {
     public const string DefaultDeviceName = "DropBridge";
     private const string FileName = "settings.ini";
-    private const int MaxNameChars = 63; // same limit as the receiver's --name
+    internal const int MaxNameChars = 63; // same limit as the receiver's --name
     private readonly string _path;
 
     public string DeviceName { get; private set; }

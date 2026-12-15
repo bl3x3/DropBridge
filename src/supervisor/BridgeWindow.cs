@@ -102,3 +102,40 @@ internal abstract class BridgeWindow : Window
         Resources[key] = brush;
     }
 }
+
+internal sealed class DeviceNameDialog : BridgeWindow
+{
+    private readonly TextBox _name;
+    private readonly Button _save;
+
+    public DeviceNameDialog(string current)
+        : base("DeviceName.xaml", "设备名称", 440, 250, false)
+    {
+        _name = Part<TextBox>("DeviceName");
+        _save = Part<Button>("Save");
+        _name.Text = current ?? "";
+        _name.TextChanged += delegate { ValidateName(); };
+        _save.Click += delegate { DialogResult = true; };
+        Loaded += delegate { _name.Focus(); _name.SelectAll(); };
+        ValidateName();
+    }
+
+    public string Value { get { return Settings.CleanName(_name.Text); } }
+
+    private void ValidateName()
+    {
+        string clean = Value;
+        var hint = Part<TextBlock>("Hint");
+        Part<TextBlock>("Count").Text = _name.Text.Length + " / " + Settings.MaxNameChars;
+        _save.IsEnabled = clean != null;
+        hint.SetResourceReference(TextBlock.ForegroundProperty, clean == null ? "Warning" : "Muted");
+        if (clean != null)
+            hint.Text = clean == _name.Text ? "" : "将保存为「" + clean + "」";
+        else if (string.IsNullOrWhiteSpace(_name.Text.Trim().TrimEnd('.')))
+            hint.Text = "请输入设备名称。";
+        else if (_name.Text.Trim().TrimEnd('.').Length > Settings.MaxNameChars)
+            hint.Text = "名称不能超过 " + Settings.MaxNameChars + " 个字符。";
+        else
+            hint.Text = "请移除 \\ / : * ? \" < > | 或不可见的控制字符。";
+    }
+}

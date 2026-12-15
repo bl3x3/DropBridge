@@ -1,0 +1,49 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      Background="{DynamicResource Canvas}">
+  <Button x:Name="CloseWindow" Style="{DynamicResource CaptionButton}" Margin="0,8,10,0"
+          VerticalAlignment="Top" HorizontalAlignment="Right" AutomationProperties.Name="关闭" ToolTip="关闭">
+    <Path Style="{DynamicResource CaptionGlyph}" Data="M1,1 L11,11 M1,11 L11,1"/>
+  </Button>
+  <StackPanel Margin="28,26,28,0">
+    <DockPanel>
+      <Border Width="50" Height="50" CornerRadius="13" Background="{DynamicResource Ocean}" Margin="0,0,14,0">
+        <Path Margin="9,11,9,10" Data="M3 2 H29 Q31 2 31 4 V20 Q31 22 29 22 H3 Q1 22 1 20 V4 Q1 2 3 2 Z M16 22 V27 M10 27 H22"
+              Stroke="White" StrokeThickness="1.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+      </Border>
+      <StackPanel VerticalAlignment="Center">
+        <TextBlock Text="设备名称" Style="{DynamicResource Headline}" HorizontalAlignment="Left"/>
+        <TextBlock Text="附近的设备会在隔空投送中看到这个名称。" Style="{DynamicResource SecondaryText}" Margin="0,4,0,0"/>
+      </StackPanel>
+    </DockPanel>
+    <Border CornerRadius="12" Background="{DynamicResource Panel}" BorderThickness="1.5" Margin="0,22,0,0" Height="46">
+      <Border.Style>
+        <Style TargetType="Border">
+          <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+          <Style.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+              <Setter Property="BorderBrush" Value="{DynamicResource Tint}"/>
+            </Trigger>
+          </Style.Triggers>
+        </Style>
+      </Border.Style>
+      <DockPanel Margin="10,0">
+        <TextBlock x:Name="Count" DockPanel.Dock="Right" Style="{DynamicResource SecondaryText}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+        <TextBox x:Name="DeviceName" BorderThickness="0" FontSize="16" VerticalContentAlignment="Center"
+                 AutomationProperties.Name="设备名称" Background="Transparent" Foreground="{DynamicResource Ink}"
+                 CaretBrush="{DynamicResource Tint}" SelectionBrush="{DynamicResource Action}">
+          <TextBox.Template>
+            <ControlTemplate TargetType="TextBox">
+              <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+            </ControlTemplate>
+          </TextBox.Template>
+        </TextBox>
+      </DockPanel>
+    </Border>
+    <TextBlock x:Name="Hint" Style="{DynamicResource SecondaryText}" TextTrimming="CharacterEllipsis" Margin="2,7,2,0"/>
+  </StackPanel>
+  <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,28,23">
+    <Button Content="取消" IsCancel="True" Style="{DynamicResource QuietButton}" Margin="0,0,10,0"/>
+    <Button x:Name="Save" Content="保存" IsDefault="True" MinWidth="88" Style="{DynamicResource ActionButton}"/>
+  </StackPanel>
+</Grid>
