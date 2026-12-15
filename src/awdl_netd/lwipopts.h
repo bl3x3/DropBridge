@@ -53,24 +53,38 @@
  * Measured locally (tools/test_netd_tcp.py --case soak): with 8, inbound
  * frames are already dropped at 8 segments (11 KB) of in-flight data and
  * goodput falls from ~2 MB/s to 0.38 MB/s (3 rewinds) and 0.01 MB/s (28
- * rewinds) as the window grows. TCP_WND here is 240 KB, so a deeper queue is
- * the intended pairing: 64 holds 87 KB of segments and stays under the win32
- * port's 100-entry mailbox ring. */
+ * rewinds) as the window grows. 64 holds 87 KB of plain segments, or over 1 MB
+ * of the joined ones awdld hands over, and stays under the win32 port's
+ * 100-entry mailbox ring. */
 #ifndef MEMP_NUM_TCPIP_MSG_INPKT
 #define MEMP_NUM_TCPIP_MSG_INPKT 64
 #endif
 #define MEMP_NUM_TCP_PCB 16
 #define MEMP_NUM_TCP_SEG 2048
-#define PBUF_POOL_SIZE 256
+/* More than the window below: a frame without a pbuf is a frame lost. */
+#define PBUF_POOL_SIZE 1024
 #define PBUF_POOL_BUFSIZE 1600
 #define TCP_MSS 1360
 #define LWIP_WND_SCALE 1
-#define TCP_RCV_SCALE 2
-#define TCP_WND (240 * 1024)
+#define TCP_RCV_SCALE 4
+/* What the air carries in 20 ms at 80 MHz, so that the sender still has frames
+ * ready when both sides come back from the social channel. */
+#define TCP_WND (640 * 1024)
+/* An answer takes the air from the sender for about as long as 8 KB of its data
+ * do. lwIP's own threshold, four segments, sent one for every 5 KB read. */
+#define TCP_WND_UPDATE_THRESHOLD (TCP_WND / 4)
+/* Selective acknowledgements, and what tcp_answers.c adds to them. */
+#define LWIP_TCP_SACK_OUT 1
+#define LWIP_TCP_PCB_NUM_EXT_ARGS 1
+#define LWIP_HOOK_FILENAME "lwip_hooks.h"
 /* 32 KB on its way at most held sending to about 1.2 MB/s: an answer takes
  * 10-30 ms over AWDL. */
-#define TCP_SND_BUF (256 * 1024)
-#define TCP_SND_QUEUELEN 512
+#define TCP_SND_BUF (512 * 1024)
+#define TCP_SND_QUEUELEN 1024
+/* The way to the peer is one radio link that nobody else's traffic crosses, and
+ * the radio takes frames no faster than it sends them. lwIP's usual start, three
+ * segments, left the first second of a file nearly unused. */
+#define LWIP_TCP_CALC_INITIAL_CWND(mss) ((tcpwnd_size_t)(96 * (mss)))
 #define TCP_SNDLOWAT (32 * 1024)
 /* lwIP counts its retransmission timer in ticks of twice this and never waits
  * less than about three of them. At the default 250 ms a lost tail cost 1.5 s,

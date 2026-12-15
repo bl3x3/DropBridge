@@ -1,6 +1,6 @@
 # 当前状态（2026-11-10，截至 Q70）
 
-> **2026-12-15 之后的变化见 [WORK_QUEUE.md](WORK_QUEUE.md) 的 Q74–Q77**：已重新编译并实测；带宽改为 40 MHz（速度异常时退回 20 MHz）；主控 metric 改为 1000；新增发送。下文未逐条更新。
+> **2026-12-15 之后的变化见 [WORK_QUEUE.md](WORK_QUEUE.md) 的 Q74–Q80**：已重新编译并实测；带宽改为 80 MHz（速度异常时逐级退到 40、20 MHz）；主控 metric 改为 1000；新增发送。下文未逐条更新。
 
 > 这份文档是给接手的人看的，回答四个问题：现在是什么样、能做什么、卡在哪里、怎么复现。
 > 进度和证据以 [WORK_QUEUE.md](WORK_QUEUE.md) 为准，过程记录见 [WORK_LOG.md](../WORK_LOG.md)，为什么这样设计见 [FINAL_PLAN.md](FINAL_PLAN.md)。

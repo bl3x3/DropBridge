@@ -77,7 +77,7 @@ iPhone ──AWDL──> RTL8821CU ──USB──> airbridge_radio.exe
 保留并加固：
 
 - `radio`、`awdld`、`netd`、`receiver.py` 的协议与实现；
-- 40 MHz / ch149 作为推荐配置（80 MHz 在当前 devourer 路径不可用）。
+- 40 MHz / ch149 作为推荐配置（80 MHz 在当前 devourer 路径不可用）。**2026-12-16 更正：80 MHz 已可用并作为默认，见 WORK_QUEUE 的 Q78。**
 
 新增：
 
@@ -156,7 +156,7 @@ iPhone ──AWDL──> RTL8821CU ──USB──> airbridge_radio.exe
 - 用 Dart 重写 AWDL/AirDrop（收益未被证明，成本最高）；
 - 合并成单进程（GPL-2.0-only 与 GPL-3.0 不兼容）；
 - Wintun 回退路线；
-- 80 MHz（devourer 路径已实测不可用）；
+- 80 MHz（devourer 路径已实测不可用；2026-12-16 更正：已可用，见 Q78）；
 - 把 receiver 改写成 C++（仅当 M3 证明 Python 或本地回环是瓶颈）。
 
 ## 9. 里程碑与判定

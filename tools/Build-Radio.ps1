@@ -36,8 +36,8 @@ if (Test-Path (Join-Path $vcpkg 'installed\x64-windows\lib\libusb-1.0.lib')) {
 }
 Invoke-Checked 'radio configure' $cmake $configure
 & $cmake --build (Join-Path $root 'build\radio_usb') --config Release --parallel 8 `
-    --target airbridge_radio radio_pipe_bridge peer_telemetry_test channel_completion_test rx_aggregation_test tx_rate_test tx_aggregation_test
+    --target airbridge_radio radio_pipe_bridge peer_telemetry_test channel_completion_test rx_aggregation_test tx_rate_test tx_aggregation_test repeated_frames_test
 if ($LASTEXITCODE -ne 0) { throw 'radio build failed' }
 & (Join-Path (Split-Path $cmake) 'ctest.exe') --test-dir (Join-Path $root 'build\radio_usb') `
-    -C Release -R '^(peer_telemetry|channel_completion|rx_aggregation|tx_rate|tx_aggregation)$' --output-on-failure
+    -C Release -R '^(peer_telemetry|channel_completion|rx_aggregation|tx_rate|tx_aggregation|repeated_frames)$' --output-on-failure
 if ($LASTEXITCODE -ne 0) { throw 'radio offline regression failed' }

@@ -96,4 +96,4 @@
 
 2026-11-10 之前，脚本按原文件名复制，WinAWDL 和 devourer 的 `LICENSE` 同名，后者覆盖前者，包里缺 WinAWDL 的 MIT 文本；同日改为各自改名复制，并加入本仓库的 `LICENSE`、`NOTICE` 和 WinAWDL `airdrop/LICENSE`。此前打出的包仍有这个缺口。
 
-没有附带的：libusb 的 LGPL 文本、lwIP 的 BSD 声明、VC++ 运行库条款、Realtek 固件的任何授权文本（上游本来就没有）。这些都是发布前要处理的缺口，见 §5。
+2026-12-16 起附带 libusb 的 LGPL 文本（`libusb-COPYING.txt`）和 lwIP 的 BSD 声明（`lwIP-COPYING.txt`），取自 `build\deps` 里实际编译的源码。没有附带的：VC++ 运行库条款、Realtek 固件的任何授权文本（上游本来就没有）。这些都是发布前要处理的缺口，见 §5。

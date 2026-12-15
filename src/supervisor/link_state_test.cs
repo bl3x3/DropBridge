@@ -28,6 +28,7 @@ internal static class LinkStateTest
         supervisor.OnPeerStatus("22:19:20 INFO : peers 2 | rx action 10, data 4 | tx action 9, data 3 | followers 1 | sync tree x");
         Require(supervisor.Peers == 2 && supervisor.Followers == 1, "counts not read");
         Require(supervisor.IgnoredSeconds == 0, "followed, yet counted as ignored");
+        Require(!supervisor.NobodyUsesTheLink, "a follower would lose the address it uses");
         supervisor.OnPeerStatus("peers 1 | rx action 10 | followers 0 | sync tree x");
         Thread.Sleep(700);
         double ignored = supervisor.IgnoredSeconds;
@@ -38,7 +39,18 @@ internal static class LinkStateTest
         Require(supervisor.Peers == 1, "another line changed the counts");
         supervisor.OnPeerStatus("peers 0 | rx action 10 | followers 0 | sync tree x");
         Require(supervisor.IgnoredSeconds == 0, "nobody in range, yet counted as ignored");
+        Require(supervisor.NobodyUsesTheLink, "nobody in range, yet the link counts as used");
         Console.WriteLine("PASS: peers and followers");
+
+        // A stall counts against the channel width; a refusal or an end does not.
+        Require(Supervisor.UploadStalled(stamp + "127.0.0.1 \"POST /Upload HTTP/1.1\" 408 -"), "a stall was missed");
+        Require(!Supervisor.UploadStalled(stamp + "127.0.0.1 \"POST /Upload HTTP/1.1\" 200 -"), "a finished upload");
+        Require(!Supervisor.UploadStalled(stamp + "127.0.0.1 \"POST /Ask HTTP/1.1\" 408 -"), "another request");
+        Require(supervisor.RadioArguments == "149 80", "the default width");
+        Require(supervisor.NarrowBand() && supervisor.Width == 40, "80 -> 40");
+        Require(supervisor.NarrowBand() && supervisor.Width == 20, "40 -> 20");
+        Require(!supervisor.NarrowBand() && supervisor.RadioArguments == "149 20", "below 20");
+        Console.WriteLine("PASS: channel width steps");
 
         bool slept;
         Require(AwakeClock.Credit(110, out slept) == 110 && !slept, "a normal tick");

@@ -6,7 +6,7 @@
 
 1. **管道协议是可用的接缝。** `radio_link` v3 是 MIT 头文件，消息为 8 字节小端头 + 载荷，上限 16384 字节；USB 后端不需要改这条线格式。
 2. **radio 程序不是「换一个类」就能复用。** `serve_client()` 直接接收 `devourer::PcieTransport &bus` 并调用 `bus.tx_kick()`；`main()` 用 `CreateRadioPcie()` 和 `set_tx_kick_deferred()`。USB 没有这些调用，必须新增一个 USB radio 主程序（可以复用 `pipe_server.h`、`block_ack.h`、`rate_ladder.h`、`reorder_buffer.h`、`outgoing_session.h`、`frame_capture.h`）。
-3. **（2026-12-15 更正：下面这条结论是错的。）** 8821C 会自行应答块确认，软件只要应答 ADDBA 并按序号重排即可（`src/radio_usb/rx_aggregation.h`），接收由 1.9–2.6 升到 4.5–4.9 MB/s（20 MHz），见 `evidence/speed-2026-12-15.log`。原文：接收方向硬件 BlockAck 在 8821C 上不可用。 `IRadio::AcceptBlockAck()` / `EndBlockAck()` 是 fork 为 8852C 新增的补丁（`57b6f14`），OpenIPC 上游从未包含，Jaguar2（8821C）也没有实现。因此：
+3. **（2026-12-15 更正：下面这条结论是错的。）** 8821C 会自行应答块确认，软件只要应答 ADDBA 并按序号重排即可（`src/radio_usb/rx_aggregation.h`），接收由 1.9–2.6 升到 4.5–4.9 MB/s（20 MHz），见 `evidence/speed-2026-12-15.log`；2026-12-16 在 80 MHz 下为 21–24 MB/s，见 `evidence/speed-2026-12-16.log`。原文：接收方向硬件 BlockAck 在 8821C 上不可用。 `IRadio::AcceptBlockAck()` / `EndBlockAck()` 是 fork 为 8852C 新增的补丁（`57b6f14`），OpenIPC 上游从未包含，Jaguar2（8821C）也没有实现。因此：
    - radio 的 `answer_block_ack()` 会在 `AcceptBlockAck()` 返回 false 时提前返回，不发送 ADDBA 响应；
    - iPhone 不会得到对 Windows 的聚合许可，接收方向退化为单 MPDU；
    - 这是**功能可用、吞吐受限**的降级，不是「聚合已支持」。

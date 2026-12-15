@@ -49,6 +49,8 @@ add_executable(tx_rate_test tx_rate_test.cpp)
 add_test(NAME tx_rate COMMAND tx_rate_test)
 add_executable(tx_aggregation_test tx_aggregation_test.cpp)
 add_test(NAME tx_aggregation COMMAND tx_aggregation_test)
+add_executable(repeated_frames_test repeated_frames_test.cpp)
+add_test(NAME repeated_frames COMMAND repeated_frames_test)
 
 # awdld (WinAWDL/OWL) still opens the named pipe; this byte pump connects it to
 # the TCP radio without touching the wire protocol.

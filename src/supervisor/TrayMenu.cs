@@ -17,7 +17,7 @@ internal sealed class TrayMenu : ContextMenuStrip
     internal readonly ToolStripMenuItem SendTo = new ToolStripMenuItem("添加到右键「发送到」菜单");
     internal readonly ToolStripMenuItem Beacon = new ToolStripMenuItem("通过蓝牙辅助发现");
     internal readonly ToolStripMenuItem StillCopy = new ToolStripMenuItem("为实况照片生成静态副本");
-    internal readonly ToolStripMenuItem AutoRefresh = new ToolStripMenuItem("传完自动刷新连接");
+    internal readonly ToolStripMenuItem AutoRefresh = new ToolStripMenuItem("传完后自动恢复连接");
     internal readonly ToolStripMenuItem RefreshLink = new ToolStripMenuItem("刷新连接");
     internal readonly ToolStripMenuItem Restart = new ToolStripMenuItem("重新启动后端");
     internal readonly ToolStripMenuItem Maintenance = new ToolStripMenuItem("诊断与维护");
@@ -69,7 +69,7 @@ internal sealed class TrayMenu : ContextMenuStrip
         SendTo.ToolTipText = "在资源管理器中右键文件 → 发送到 → DropBridge。Windows 11 请先点「显示更多选项」。";
         Beacon.ToolTipText = "通过蓝牙广播帮助附近的 Apple 设备发现这台电脑";
         StillCopy.ToolTipText = "收到实况照片或 HEIC 时，额外保存一份方便查看的 JPG";
-        AutoRefresh.ToolTipText = "每次接收完成约 10 秒后在后台刷新连接";
+        AutoRefresh.ToolTipText = "接收完成后，等对方离开或不再响应这台电脑时，在后台刷新一次连接";
         RefreshLink.ToolTipText = "约 1 秒。手机看不到这台电脑时可以先试试";
         Restart.ToolTipText = "连同网卡一起重新初始化，约 10 秒";
         Unregister.ToolTipText = "删除开始菜单快捷方式与 dropbridge:// 协议后，系统通知里的按钮将不可用";

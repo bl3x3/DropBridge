@@ -50,6 +50,18 @@ int main() {
         repeats += tx.due(now).window.has_value();
     }
     require(repeats == 3, "the last word is repeated a few times");
+
+    // Held back for 65 ms, a frame may still be in the chip 100 ms after it was
+    // handed over: the window stays at it.
+    tx.numbered(phone, frame, now);
+    now += 100ms;
+    tx.held_back(65ms);
+    due = tx.due(now);
+    require(!due.window || due.window->second == start + 2, "gave up on a frame held back");
+    now += 60ms;
+    due = tx.due(now);
+    require(due.window && due.window->second == start + 3, "window past the frame held back");
+
     tx.ended({phone, 0, false});
     require(tx.due(now).closed && tx.numbered(phone, frame, now).empty(), "ended by the station");
     std::printf("PASS: transmit aggregation\n");

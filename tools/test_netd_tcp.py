@@ -52,6 +52,10 @@ class Peer:
         self.response = bytearray()
         self.response_first = self.response_last = None
         self.syn = self.fin = self.rst = self.closed = False
+        self.sacks = []  # (ack, first block) of every answer that carried one
+        self.answers = []  # (ack, where the window ends) of every answer
+        self.starts = []  # the sequence number of every SYN/ACK
+        self.silent = False  # do not acknowledge
         self.error = None
         self.thread = threading.Thread(target=self.read, daemon=True)
         self.thread.start()
@@ -75,10 +79,18 @@ class Peer:
             self.response = bytearray()
             self.response_first = self.response_last = None
             self.syn = self.fin = self.rst = False
+            self.sacks, self.answers, self.starts = [], [], []
             self.error = None
             self.cv.notify_all()
-        self.send(2, seq=self.seq0, options=b'\x02\x04\x05\x50\x03\x03\x00\x00')
+        self.send(2, seq=self.seq0, options=b'\x02\x04\x05\x50\x03\x03\x00\x01\x04\x02\x01\x01')
         self.wait(lambda: self.syn and self.acked == self.seq0 + 1, 'SYN/ACK')
+
+    def send_raw_syn(self):
+        """The same SYN again, whatever has been answered meanwhile."""
+        with self.cv:
+            kept, self.next_rx = self.next_rx, 0
+            self.send(2, seq=self.seq0, options=b'\x02\x04\x05\x50\x03\x03\x00\x01\x04\x02\x01\x01')
+            self.next_rx = kept
 
     def wait(self, predicate, what, timeout=10):
         with self.cv:
@@ -135,6 +147,7 @@ class Peer:
                         self.rst = True
                     if flags & 2:
                         self.syn = True
+                        self.starts.append(seq)
                         self.next_rx = seq + 1
                         options = tcp[20:(offset >> 4) * 4]
                         i = 0
@@ -146,9 +159,13 @@ class Peer:
                             if options[i] == 3:
                                 self.scale = min(options[i + 2], 14)
                             i += size
+                    options = tcp[20:(offset >> 4) * 4]
+                    if not flags & 2 and options[:3] == b'\x01\x01\x05':
+                        self.sacks.append((ack, struct.unpack_from('!II', options, 4)))
                     if flags & 16:
                         self.acked = max(self.acked, ack)
                         self.window = window if flags & 2 else window << self.scale
+                        self.answers.append((ack, ack + self.window))
                     if payload and seq == self.next_rx:
                         if not self.response:
                             self.response_first = time.monotonic()
@@ -159,7 +176,7 @@ class Peer:
                         self.next_rx += 1
                         self.fin = True
                     self.cv.notify_all()
-                if flags & 3 or payload:
+                if (flags & 3 or payload) and not self.silent:
                     self.send(16)
         except Exception as error:
             if not self.closed:
@@ -424,6 +441,142 @@ def roundtrip(exe):
     finally:
         run.close()
         worker.join(timeout=2)
+
+
+def repeated(exe):
+    """Data that comes twice is named in the first SACK block (DSACK)."""
+    run = Run(exe, 'repeated', rcvbuf=None)
+    received = bytearray()
+
+    def receiver():
+        while chunk := run.local.recv(4096):
+            received.extend(chunk)
+
+    worker = threading.Thread(target=receiver, daemon=True)
+    worker.start()
+    peer = run.peer
+    data = bytes(range(256)) * 16
+    try:
+        base = peer.seq
+        peer.upload(data)
+        assert not peer.sacks, 'SACK without a reason'
+        end = peer.seq
+        peer.send(24, data[1000:2000], seq=base + 1000)
+        peer.wait(lambda: (end, (base + 1000, base + 2000)) in peer.sacks, 'DSACK for a repeated segment')
+
+        # awdld joins a repeated segment with the new one after it.
+        peer.sacks.clear()
+        peer.seq += 500
+        peer.send(24, data[-300:] + b'n' * 500, seq=end - 300)
+        peer.wait(lambda: peer.acked == peer.seq, 'the new data')
+        assert (end, (end - 300, end)) in peer.sacks, f'DSACK for the old part: {peer.sacks}'
+
+        # A real hole: its SACK lies above the acknowledgement, and the DSACK
+        # from before is gone.
+        peer.sacks.clear()
+        hole = peer.seq
+        peer.send(24, b'2' * 100, seq=hole + 100)
+        peer.wait(lambda: (hole, (hole + 100, hole + 200)) in peer.sacks, 'SACK after a hole')
+        assert len(peer.sacks) == 1, peer.sacks
+        peer.seq += 200
+        peer.send(24, b'1' * 100, seq=hole)
+        peer.wait(lambda: peer.acked == peer.seq, 'the filled hole')
+        peer.sacks.clear()
+        peer.upload(data)
+        assert not peer.sacks, 'SACK after the hole was filled'
+        peer.finish()
+        worker.join(timeout=3)
+        assert bytes(received) == data + b'n' * 500 + b'1' * 100 + b'2' * 100 + data, 'proxy byte mismatch'
+        print('PASS: repeated data reported as such, holes as holes, bytes exact')
+    finally:
+        run.close()
+
+
+def eager(exe):
+    """A SYN that arrives 40 times opens one connection, and the first answer
+    to it stays the valid one: that is the one the other side goes by."""
+    run = Run(exe, 'eager', rcvbuf=None)
+    peer = run.peer
+    try:
+        for round_ in range(3):
+            run.local.close()
+            port, seq0 = 51000 + round_, 5000 + 1000 * round_
+            with peer.cv:
+                peer.peer_port, peer.seq0 = port, seq0
+                peer.seq, peer.acked, peer.next_rx = seq0 + 1, seq0, 0
+                peer.syn = peer.fin = peer.rst = False
+                peer.starts, peer.silent = [], True
+            for _ in range(40):
+                peer.send_raw_syn()
+                time.sleep(0.01)  # lwIP looks at its counters every 100 ms
+            peer.wait(lambda: peer.syn and peer.acked == seq0 + 1, 'SYN/ACK')
+            time.sleep(0.3)
+            assert len(peer.starts) >= 12, 'the copies were not answered, so this shows nothing'
+            assert len(set(peer.starts)) == 1, f'{len(set(peer.starts))} connections for one SYN'
+            peer.silent, peer.next_rx = False, peer.starts[0] + 1
+            peer.send(16)
+            run.local, _ = run.server.accept()
+            run.local.settimeout(5)
+            peer.upload(b'hello' * 100)
+            got = b''
+            while len(got) < 500:
+                got += run.local.recv(500)
+            assert got == b'hello' * 100 and not peer.rst
+        print('PASS: 40 copies of a SYN, one working connection')
+    finally:
+        run.close()
+
+
+def young(exe):
+    """A young connection gets an answer for every two segments, however many
+    awdld joined into one packet; later there are fewer."""
+    run = Run(exe, 'young', rcvbuf=None)
+    received = bytearray()
+
+    def receiver():
+        while chunk := run.local.recv(65536):
+            received.extend(chunk)
+
+    worker = threading.Thread(target=receiver, daemon=True)
+    worker.start()
+    peer = run.peer
+    joined = bytes(range(250)) * 100  # 25000 bytes: 18 segments and a bit
+    sent = bytearray()
+
+    def send():
+        with peer.cv:
+            peer.answers.clear()
+            seq = peer.seq
+            peer.seq += len(joined)
+        sent.extend(joined)
+        peer.send(24, joined, seq=seq)
+        return seq
+
+    try:
+        for _ in range(3):
+            first = send()
+            peer.wait(lambda: peer.acked == peer.seq, 'all of it acknowledged')
+            acks = [ack for ack, _ in peer.answers]
+            steps = list(range(first + 2 * MSS, first + len(joined), 2 * MSS)) + [first + len(joined)]
+            assert acks[:len(steps)] == steps, f'{[a - first for a in acks]}'
+            edges = [edge for _, edge in peer.answers]
+            # The window is announced in units of 1 << scale.
+            assert all(b >= a - (1 << peer.scale) for a, b in zip(edges, edges[1:])), 'the window shrank'
+        count = 0
+        while len(sent) < 4 << 20:
+            before = peer.acked
+            send()
+            send()  # the second one is not waited for by a delayed answer
+            peer.wait(lambda: peer.acked == peer.seq, 'all of it acknowledged')
+            assert peer.acked == before + 2 * len(joined)
+            count = len(peer.answers)
+        assert count <= 4, f'{count} answers to two packets of an old connection'
+        peer.finish()
+        worker.join(timeout=3)
+        assert received == sent, 'proxy byte mismatch'
+        print('PASS: stepwise answers at the start, few later, window edge steady, bytes exact')
+    finally:
+        run.close()
 
 
 def pressure(exe, expect_stuck=False):
@@ -729,7 +882,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
     parser.add_argument('--expect-stuck', action='store_true', help='record the pre-fix cleanup defect')
-    parser.add_argument('--case', choices=('all', 'roundtrip', 'pressure', 'faults', 'soak', 'outbound'),
+    parser.add_argument('--case', choices=('all', 'roundtrip', 'repeated', 'young', 'eager', 'pressure', 'faults', 'soak', 'outbound'),
                         default='roundtrip')
     parser.add_argument('--mb', type=float, default=64.0, help='soak: payload size per connection')
     parser.add_argument('--cycles', type=int, default=1, help='soak: sequential connections')
@@ -749,6 +902,14 @@ def main():
     exe = args.exe.resolve(strict=True)
     if not args.expect_stuck and args.case in ('all', 'roundtrip'):
         roundtrip(exe)
+    if args.case in ('all', 'repeated', 'faults'):
+        repeated(exe)
+        young(exe)
+        eager(exe)
+    if args.case == 'young':
+        young(exe)
+    if args.case == 'eager':
+        eager(exe)
     if args.case in ('all', 'pressure', 'faults'):
         pressure(exe, args.expect_stuck)
     if args.case in ('all', 'faults'):

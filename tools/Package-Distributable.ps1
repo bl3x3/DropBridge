@@ -113,11 +113,15 @@ foreach ($license in @(
     @('upstream\winawdl\LICENSE', 'WinAWDL-LICENSE.txt'),
     @('upstream\winawdl\airdrop\LICENSE', 'WinAWDL-airdrop-LICENSE.txt'),
     @('upstream\devourer\LICENSE', 'devourer-LICENSE.txt'),
-    @('upstream\winawdl\upstream\owl\COPYING', 'OWL-COPYING.txt')
+    @('upstream\winawdl\upstream\owl\COPYING', 'OWL-COPYING.txt'),
+    @('build\deps\libusb-src\COPYING', 'libusb-COPYING.txt'),
+    @('build\deps\lwip\COPYING', 'lwIP-COPYING.txt')
 )) {
     $path = Join-Path $root $license[0]
     if (Test-Path $path) {
         Copy-Item $path (Join-Path $stage ('licenses\' + $license[1])) -Force
+    } else {
+        Write-Warning ('licence text missing from the package: ' + $license[0])
     }
 }
 

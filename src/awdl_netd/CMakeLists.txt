@@ -26,6 +26,7 @@ file(GLOB LWIP_CORE
 add_library(lwip STATIC
     ${LWIP_CORE}
     "${LWIP_CONTRIB}/ports/win32/sys_arch.c"
+    tcp_answers.c
 )
 target_include_directories(lwip PUBLIC
     "${LWIP_DIR}/src/include"

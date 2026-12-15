@@ -453,16 +453,16 @@ internal sealed class Supervisor
     public string RadioArguments { get { return _channel + " " + _width; } }
     // RTL8821CU is 1T1R; announcing a second receive stream exceeds the hardware.
     public string AwdldArguments { get { return "-c " + _channel + " -s " + AwdldStreams + " -j " + (TcpMerge ? "400" : "0") + " -v"; } }
-    // 40 MHz: 8-10 MB/s against 4.5-4.9 at 20 MHz (Mac, 2026-12-15). Nothing
-    // arrives at 80 MHz.
-    /// <summary>40 MHz ran slowly here: use 20 MHz from the next radio start
-    /// until the tray ends. False when it is 20 MHz already.</summary>
+    // With a Mac: 80 MHz 20-24 MB/s, 40 MHz 8-10, 20 MHz 4.5-4.9.
+    /// <summary>This width ran slowly here: use the next narrower one from the
+    /// next radio start until the tray ends. False when it is 20 MHz already.</summary>
     public bool NarrowBand()
     {
         if (_width <= 20) return false;
-        _width = 20;
+        _width = _width > 40 ? 40 : 20;
         return true;
     }
+    public int Width { get { return _width; } }
 
     public string BandText { get { return "ch" + _channel + " / " + _width + " MHz"; } }
     private readonly string _root;
@@ -482,7 +482,7 @@ internal sealed class Supervisor
     public string LastError = "";
 
     public Supervisor(string root, string sessionStamp, bool prepareDirectories,
-                      int channel = 149, int width = 40, string dataDirectory = null,
+                      int channel = 149, int width = 80, string dataDirectory = null,
                       string channelSequence = "social", bool tcpMerge = true)
     {
         if (channelSequence != "social" && channelSequence != "fixed")
@@ -653,6 +653,10 @@ internal sealed class Supervisor
             return since < 0 ? 0 : (AwakeClock.Milliseconds - since) / 1000.0;
         }
     }
+
+    /// <summary>A new address would disturb nobody: either there is no peer, or
+    /// the peers have not followed this PC for 15 seconds.</summary>
+    public bool NobodyUsesTheLink { get { return Peers == 0 || IgnoredSeconds >= 15; } }
 
     private static int NumberAfter(string line, string marker)
     {
@@ -951,6 +955,7 @@ internal sealed class Supervisor
         // Access-log form: 127.0.0.1 "POST /Upload HTTP/1.1" 200 -  (any status ends it)
         if (line.IndexOf("\"POST /Upload ", StringComparison.Ordinal) >= 0)
         {
+            if (UploadStalled(line)) Interlocked.Exchange(ref _stalled, 1);
             Interlocked.Exchange(ref _uploading, 0);
             Interlocked.Exchange(ref _transferActivityTicks, now);
             Interlocked.Exchange(ref _transferEndTicks, now);
@@ -969,6 +974,19 @@ internal sealed class Supervisor
             Interlocked.Exchange(ref _transferActivityTicks, now);
         }
     }
+
+    private int _stalled;
+
+    /// <summary>The data of an upload stopped coming (408), as opposed to one the
+    /// sender ended or this PC refused.</summary>
+    public static bool UploadStalled(string line)
+    {
+        int at = line.IndexOf("\"POST /Upload ", StringComparison.Ordinal);
+        return at >= 0 && line.IndexOf("\" 408 ", at, StringComparison.Ordinal) > 0;
+    }
+
+    /// <summary>Whether an upload stalled since the last call.</summary>
+    public bool TakeStalled() { return Interlocked.Exchange(ref _stalled, 0) != 0; }
 
     public List<string> DeadNames()
     {
@@ -2714,18 +2732,27 @@ internal sealed class TrayApp : ApplicationContext
         LogLine("refresh after transfer " + (_prefs.RefreshAfterTransfer ? "on" : "off"));
         _icon.ShowBalloonTip(3000, _icon.Text,
             _prefs.RefreshAfterTransfer
-                ? "已开启：每次收完文件会在后台刷新一次连接（不到 1 秒）"
+                ? "已开启：传完后等对方离开或不再响应时，会在后台刷新一次连接"
                 : "已关闭：传完后如果手机看不到本机，请手动点「刷新连接」",
             ToolTipIcon.Info);
     }
 
-    /* Q51: once an upload has ended and the receiver has been quiet for
-     * RefreshQuietSeconds (a follow-up batch postpones it), give the link a fresh
-     * address. It takes about half a second and says nothing; a transfer that ran
-     * at a degraded rate restarts the radio as well, at most every 10 minutes. */
+    /* Q51: after a transfer the phone sometimes stayed in range without following
+     * this PC any more, and a fresh address brought it back. It used to get one
+     * after every transfer. But the other side keeps the old address for some
+     * seconds, and whoever sends again in that time waits for nothing (5 of 22
+     * tries, 2026-12-16). So it waits until everybody has left, or until those in
+     * range do not follow us. It takes about half a second and says nothing; a
+     * transfer that ran at a degraded rate restarts the radio as well, at most
+     * every 10 minutes. */
     private void CheckRefreshAfterTransfer()
     {
         if (_exiting || !_supervisor.Running || ChangeInProgress) return;
+        if (_supervisor.TakeStalled() && !_slowTransfer)
+        {
+            _slowTransfer = true;
+            _supervisor.Log("the data of a transfer stopped coming");
+        }
         if (!_prefs.RefreshAfterTransfer && !_slowTransfer) return;
         DateTime ended = _supervisor.TransferEndUtc;
         if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
@@ -2738,13 +2765,13 @@ internal sealed class TrayApp : ApplicationContext
         if (resetRadio)
         {
             _lastSlowResetUtc = DateTime.UtcNow;
-            // 40 MHz has only been measured with a Mac so far, and an iPhone once
-            // did worse on it than on 20 MHz.
+            // A wide channel needs more signal and is more often in use by others.
             _supervisor.Log("transfer finished at a low link rate; restarting the radio" +
-                            (_supervisor.NarrowBand() ? " at 20 MHz" : ""));
+                            (_supervisor.NarrowBand() ? " at " + _supervisor.Width + " MHz" : ""));
             RequestStart(false, true);
             return;
         }
+        if (!_supervisor.NobodyUsesTheLink) return;
         RequestLinkRefresh("transfer finished", false);
     }
 
@@ -3841,7 +3868,7 @@ internal sealed class Settings
                 text.AppendLine("# beacon: 是否周期性发蓝牙 beacon 帮 iPhone 发现本机");
                 text.AppendLine("# stillCopy: 收到的实况图/HEIC 是否自动生成一份单图 JPG 副本");
                 text.AppendLine("# receivedFolder: 接收文件保存到哪个目录（留空 = 包内 data\\received）");
-                text.AppendLine("# refreshAfterTransfer: 每次传完后自动刷新连接，避免手机传一次后就看不到本机");
+                text.AppendLine("# refreshAfterTransfer: 传完后，等对方离开或不再响应时自动刷新连接，避免手机传一次后看不到本机");
                 text.AppendLine("deviceName=" + DeviceName);
                 text.AppendLine("beacon=" + (Beacon ? "true" : "false"));
                 text.AppendLine("stillCopy=" + (StillCopy ? "true" : "false"));
@@ -4319,7 +4346,7 @@ internal static class Program
         int autoExitSeconds = -1;
         int autostart = 0;
         int channel = 149;
-        int width = 40;
+        int width = 80;
         string channelSequence = "social";
         bool tcpMerge = true;
         bool allowSend = true;

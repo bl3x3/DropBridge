@@ -97,6 +97,13 @@ class TxAggregation {
         return due;
     }
 
+    /* The chip sent nothing for the last `pause`: frames handed over before are
+     * done that much later. */
+    void held_back(Clock::duration pause) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (Handed &handed : handed_) handed.at += pause;
+    }
+
     /* The chip would not aggregate after all. */
     void refuse() {
         std::lock_guard<std::mutex> lock(mu_);
