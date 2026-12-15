@@ -225,8 +225,9 @@ internal static class SendText
 
     public static string Shy(int count)
     {
-        return "附近有 " + count + " 台设备只接受联系人，所以没有列出。请在它上面把隔空投送改成「所有人」" +
-               "（iPhone 10 分钟后会自动改回去）。";
+        return "附近有 " + count + " 台设备没有接受这台电脑，所以没有列出。\r\n\r\n" +
+               "多半是它的隔空投送只对联系人开放：请在它上面改成「所有人」（iPhone 10 分钟后会自动改回去），" +
+               "保持亮屏，等十几秒。";
     }
 
     /// <summary>The paths in a command line or pipe request: each one escaped, joined by '|'.</summary>

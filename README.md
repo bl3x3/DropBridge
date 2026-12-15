@@ -7,7 +7,7 @@
 
 # DropBridge
 
-**在 Windows 上接收 iPhone 隔空投送的文件**
+**在 Windows 上用隔空投送和 iPhone、iPad、Mac 互传文件**
 
 iPhone 不用装 App · 不依赖 WSL2 或虚拟机 · 不影响电脑原有 Wi-Fi
 
@@ -22,7 +22,7 @@ iPhone 不用装 App · 不依赖 WSL2 或虚拟机 · 不影响电脑原有 Wi-
 
 ---
 
-DropBridge 是一个常驻托盘的程序。它通过 WinUSB 直接驱动一张专用的 **RTL8821CU USB 无线网卡**，在用户态跑 AWDL（隔空投送底层的无线协议），让 iPhone 把电脑当成普通的隔空投送设备。
+DropBridge 是一个常驻托盘的程序。它通过 WinUSB 直接驱动一张专用的 **RTL8821CU USB 无线网卡**，在用户态跑 AWDL（隔空投送底层的无线协议），让 Apple 设备把电脑当成普通的隔空投送设备。
 
 ## 使用
 
@@ -50,9 +50,18 @@ iPhone 分享 → 隔空投送 → 选 **DropBridge**。
 - 收到后弹出通知，图片可一键复制到剪贴板。
 - 实况照片和 HEIC 默认额外生成 `<原名>-still.jpg`，方便直接查看。
 
+### 发送文件
+
+托盘菜单 →「发送文件…」，选文件（可拖放、可粘贴），选设备，点「发送」，对方点「接受」。
+
+- iPhone / iPad 先设为：控制中心 → 隔空投送 → **所有人（10 分钟）**，并保持亮屏。
+- 勾选托盘菜单「添加到右键『发送到』菜单」后，可以在资源管理器里直接右键发送。
+- 文件夹要先压缩成 zip。
+- **目前只和 Mac 上的测试接收端实测过，iPhone 还没有复测**，见下面的常见问题。
+
 ### 托盘菜单
 
-右键托盘图标：查看状态、打开/更改接收文件夹、打开日志、复制诊断信息、开机自启、安装驱动、修改设备名称、清理通知注册信息、蓝牙 beacon 开关、实况图单图副本开关、重新启动后端、重置链路、退出。
+右键托盘图标：查看状态、发送文件、打开/更改接收文件夹、打开日志、复制诊断信息、开机自启、安装驱动、修改设备名称、清理通知注册信息、蓝牙 beacon 开关、实况图单图副本开关、传完自动刷新连接、刷新连接（约 1 秒）、重新启动后端（约 10 秒）、退出。
 
 后端异常退出会自动重启，连续失败 5 次后停止，需手动「重新启动后端」。设置保存在 `data\settings.ini`。
 
@@ -81,33 +90,26 @@ DropBridge\
 <details>
 <summary><b>手机列表里看不到 DropBridge</b></summary>
 
-确认托盘状态为「运行中」、beacon 开着，再试「重新启动后端」。正常时 `awdld.log` 里有 `peers 1`。已知传完一次后可能连不上，重启后端可恢复（Q51）。
+确认托盘状态为「运行中」、beacon 开着，再点「刷新连接」（约 1 秒）。正常时 `awdld.log` 里有 `peers 1`。
 </details>
 
 <details>
-<summary><b>托盘提示「网卡没响应，请拔插」</b></summary>
+<summary><b>托盘提示「网卡没有响应…请把网卡拔下来、重新插上」</b></summary>
 
-拔下网卡再插回，然后点「重新启动后端」。
+拔下网卡再插回，程序会自动重新启动后端。
 </details>
 
 <details>
-<summary><b>托盘提示「链路速率偏低」</b></summary>
+<summary><b>速度突然很慢</b></summary>
 
-点「重置链路」。两台 iPhone 同时开隔空投送会降到约 0.1 MB/s（Q51）。
+不用操作。传输速度低于约 0.4 MB/s 时，程序会在传完后自动重启网卡，并在退出前改用 20 MHz。两台 iPhone 同时开隔空投送也会明显变慢（Q51）。
 </details>
 
 <details>
-<summary><b>为什么不能从电脑发文件给 iPhone / Mac</b></summary>
+<summary><b>发送时列表里没有我的 iPhone</b></summary>
 
-隔空投送的发送方必须向接收方证明自己的身份，这一步 DropBridge 过不去：
-
-1. **前面都走通了。** 蓝牙 beacon 唤醒手机、发现手机、拿到地址和端口、建立 TCP 连接、发起 TLS 握手，这些都已在真机上验证。
-2. **卡在证书。** iPhone 收到 DropBridge 的证书后，直接用 TLS alert 断开连接（上游日志为 `Unwilling`）。手机的隔空投送已设为「所有人」，所以问题不只出在「仅联系人」上。
-3. **很可能绕不过去。** Apple 设备之间互传时，发送方会附带由 Apple 签发的身份记录（`SenderRecordData`），只有登录了 Apple ID 的 Apple 设备才拿得到，自签证书无法伪造。iPhone 拒绝的确切 alert 类型没有抓到，所以「缺这份记录」是推断，不是实测结论。
-
-因此发送方向已在 2026-11-04 确认无法实现并停止开发（Q48），DropBridge 只做接收。排查过程见 [docs/SEND_PATH.md](docs/SEND_PATH.md)。
-
-> 以上结论只在 iPhone 上实测过，**Mac 没有测试过**。macOS 对发送方证书的校验可能比 iOS 宽松，但本项目没有做过验证，也不提供这个功能。
+1. 把 iPhone 的隔空投送改成「所有人（10 分钟）」，保持亮屏，等十几秒。10 分钟后它会自动改回「仅联系人」。
+2. 窗口显示「没有接受这台电脑」时，说明 iPhone 拒绝了这台电脑的证书。2026-11-04 测试时遇到过这种情况（Q48）；现在换成了另一种形式的证书（上游项目用这种形式向 iPhone 发送成功过），但**还没有用 iPhone 复测**，见 [docs/SEND_PATH.md](docs/SEND_PATH.md)。
 </details>
 
 <details>
@@ -127,11 +129,13 @@ iPhone ──AWDL──▶ RTL8821CU（MI_02 = WinUSB）
   └▶ awdld.exe              OWL 的 AWDL 控制面（打补丁，走 IPC 后端）
   └▶ awdl_netd.exe          lwIP 用户态网络栈、mDNS 与 TCP 8771 代理
   └▶ receiver.py            AirDrop TLS / HTTP / DVZip 接收、落盘
+
+发送：sending.py（窗口打开时才运行）──▶ awdl_netd 的 8772 出站代理 ──▶ 同一条链路
 ```
 
 `DropBridge.exe`（C# WinForms）负责按序拉起后端、看门狗、设置、通知和驱动安装。各组件为独立进程，避免 GPL-2.0（devourer）与 GPL-3.0（OWL）代码混合。
 
-固定配置为信道 149 / 20 MHz、Windows 担任同步主控、`social` 信道序列、TCP 合并开启，均由真机对比确定，背景见 [docs/FINAL_PLAN.md](docs/FINAL_PLAN.md) 和 [docs/STATUS.md](docs/STATUS.md)。
+固定配置为信道 149 / 40 MHz（速度异常时退回 20 MHz）、Windows 担任同步主控、`social` 信道序列、TCP 合并开启，均由真机对比确定，背景见 [docs/FINAL_PLAN.md](docs/FINAL_PLAN.md) 和 [docs/STATUS.md](docs/STATUS.md)。
 
 ### 仓库结构
 
@@ -187,22 +191,25 @@ dist\DropBridge\DropBridge.exe --check     # 应 exit 0
 | [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) | 发布前核对清单 |
 | [docs/FINAL_PLAN.md](docs/FINAL_PLAN.md) · [PLAN.md](docs/PLAN.md) · [PHASE0_AUDIT.md](docs/PHASE0_AUDIT.md) | 方案、计划与审计 |
 | [docs/LICENSE_MATRIX.md](docs/LICENSE_MATRIX.md) | 许可证核查 |
-| [docs/SEND_PATH.md](docs/SEND_PATH.md) | 发送方向排查（结论：无法实现） |
+| [docs/SEND_PATH.md](docs/SEND_PATH.md) | 发送方向的实现、排查记录和现状 |
 
 ## 状态与限制
 
-源码实现、本机编译、本机硬件、真实文件传输四层分开记录。当前 HEAD 含 Q68–Q70 修复，**尚未测试**，与最后一次测过的包（Q50 起）不同。
+源码实现、本机编译、本机硬件、真实文件传输四层分开记录。2026-12-15 的改动（Q71–Q74）已编译，并在本机网卡与一台 Mac 之间实测；**iPhone、待机唤醒、拔插网卡还没有复测**。
 
 | 实测（真实文件字节 / 墙钟时间） | 结果 | 出处 |
 | --- | --- | --- |
-| 1,207,111 B 图片 | 1.23 s（0.98 MB/s） | Q45 |
-| 29,456,959 B 视频 | 26.84 s（1.10 MB/s） | Q46 / Q54 |
-| 两台 iPhone 同时在线 | 0.08–0.12 MB/s | Q51 |
+| Mac → 电脑，30 MB × 6 | 8.8–10.0 MB/s | Q72 |
+| 电脑 → Mac，20 MB × 20 | 4.9–7.5 MB/s | Q73 |
+| 双向各 20 次、其间刷新连接 6 次 | 40/40 成功 | Q72 / Q73 |
+| iPhone → 电脑，1,207,111 B 图片（旧版） | 1.23 s（0.98 MB/s） | Q45 |
+| iPhone → 电脑，29,456,959 B 视频（旧版） | 26.84 s（1.10 MB/s） | Q46 / Q54 |
+| 两台 iPhone 同时在线（旧版） | 0.08–0.12 MB/s | Q51 |
 
 **未解决**
 
-- 只能接收，发送已确认无法实现（Q48）
-- 首次传输后发现丢失、多机降速（Q51）
+- 向 iPhone 发送未复测（Q48 / Q74）
+- 首次传输后发现丢失：找到并修复了可能的根因，Mac 上连续多次传输正常，iPhone 未复测；多机降速未处理（Q51 / Q71）
 - 24 小时常驻测试未完成（Q7）
 - `/Discover` 分块解析过严（Q43）
 - 驱动「未绑定 → 已绑定」未真机验证（Q53）

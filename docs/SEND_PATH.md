@@ -1,6 +1,17 @@
-# PC → iPhone 发送（已终止：确认无法实现）
+# 从电脑发送到 iPhone / iPad / Mac
 
-> **2026-11-04 结论**：用户确认 Windows → iPhone 发送无法实现，Q48 终止，DropBridge 只做接收。下文是排查过程的记录，保留备查。
+> **2026-12-15 更新（Q73 / Q74）**：托盘已有「发送文件…」窗口，电脑 → Mac 上的测试接收端稳定可用（20 MB × 20 次全部成功，4.9–7.5 MB/s）。
+> **iPhone 未复测。** 2026-11-04 曾因 iPhone 回 `certificate unknown` 判定「无法实现」，这个结论证据不足：
+>
+> 1. 上游 WinAWDL 的 README 写明向 iPhone 发送成功过（9–14 MB/s），前提是 iPhone 处于「所有人（10 分钟）」。自签证书和缺少 `SenderRecordData` 并不必然被拒。
+> 2. 「所有人」10 分钟后会自动变回「仅联系人」，当时没有记录测试那一刻的实际状态。
+> 3. 当时用的证书与上游不同：接收端证书带 critical `BasicConstraints CA:TRUE`；上游由 OpenSSL 生成，只有 SKI / AKI。现在发送使用单独的一张（`data\keys\sending`），形式与上游一致。
+>
+> 复测方法：iPhone 设「所有人（10 分钟）」并亮屏 → 托盘「发送文件…」。窗口列出 iPhone = 证书被接受；显示「没有接受这台电脑」= 仍被拒，此时看 `data\logs\<会话>\send.log` 里的 alert。
+>
+> 实现：`src/sender/sending.py`（查找、发送，协议见文件头）、`src/supervisor/SendWindow.cs`（窗口）、`src/awdl_netd/lwip_proxy.cpp`（8772 出站代理，现在默认开启）。
+
+以下是 2026-10-30 至 11-04 的排查记录，保留备查。
 
 2026-10-30。目标：电脑主动把文件发给 iPhone。iPhone 侧设为「所有人」。
 本文记录**已经打通的层**、**当前卡点**和下一步，避免下一步人重走一遍。

@@ -441,7 +441,7 @@ internal sealed class Supervisor
     }
 
     private readonly int _channel;
-    private readonly int _width;
+    private int _width;
     public readonly string ChannelSequence;
     public readonly bool TcpMerge;
     // PC -> Apple devices: netd also listens on 127.0.0.1:8772 (--no-send: not).
@@ -455,6 +455,15 @@ internal sealed class Supervisor
     public string AwdldArguments { get { return "-c " + _channel + " -s " + AwdldStreams + " -j " + (TcpMerge ? "400" : "0") + " -v"; } }
     // 40 MHz: 8-10 MB/s against 4.5-4.9 at 20 MHz (Mac, 2026-12-15). Nothing
     // arrives at 80 MHz.
+    /// <summary>40 MHz ran slowly here: use 20 MHz from the next radio start
+    /// until the tray ends. False when it is 20 MHz already.</summary>
+    public bool NarrowBand()
+    {
+        if (_width <= 20) return false;
+        _width = 20;
+        return true;
+    }
+
     public string BandText { get { return "ch" + _channel + " / " + _width + " MHz"; } }
     private readonly string _root;
     private readonly string _backend;
@@ -2830,7 +2839,10 @@ internal sealed class TrayApp : ApplicationContext
         if (resetRadio)
         {
             _lastSlowResetUtc = DateTime.UtcNow;
-            _supervisor.Log("transfer finished at a low link rate; restarting the radio");
+            // 40 MHz has only been measured with a Mac so far, and an iPhone once
+            // did worse on it than on 20 MHz.
+            _supervisor.Log("transfer finished at a low link rate; restarting the radio" +
+                            (_supervisor.NarrowBand() ? " at 20 MHz" : ""));
             RequestStart(false, true);
             return;
         }
