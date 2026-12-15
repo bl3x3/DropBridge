@@ -32,7 +32,7 @@ add_subdirectory("${AIRBRIDGE_DEVOURER_SOURCE}"
                  devourer EXCLUDE_FROM_ALL)
 
 add_executable(airbridge_radio main.cpp radio_link.h)
-target_link_libraries(airbridge_radio PRIVATE devourer PkgConfig::libusb ws2_32)
+target_link_libraries(airbridge_radio PRIVATE devourer PkgConfig::libusb ws2_32 winmm)
 target_compile_features(airbridge_radio PRIVATE cxx_std_20)
 
 enable_testing()

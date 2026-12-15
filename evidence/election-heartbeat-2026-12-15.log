@@ -1,0 +1,59 @@
+# 2026-12-15 选举计数器停滞：苹果设备约 10 秒后弃用 OWL 主控
+# 对端：Mac mini（macOS 27.2.1），信道 149。地址均为 AWDL 随机地址。
+#
+# 一、修复前（metric=2000，counter 固定 5000000）：Mac 内核日志
+22:11:22.311 programChipWithNewMaster: Programming new Mst: 56:AE:5B:B3:18:09 at 152673.630ms HC 1 met 2000 my met 510
+22:11:27.584  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:28.632  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:29.622  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:29.682  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:30.730  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:31.779  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:32.828  STALE RLFC 5000000 seen on same tree 56:AE:5B:B3:18:09 from peer 56:AE:5B:B3:18:09, ignoring
+22:11:32.828 programChipWithNewMaster: Programming new Mst: 72:86:EB:36:5D:EC at 152684.147ms HC 0 met 510 my met 510
+
+# 二、修复前 awdld 视角：自认主控，但 followers=0
+22:11:22.897 [awdld] 22:11:22 INFO : peers 1 | rx action 471, data 28309 (8624 joined) | tx action 868, data 10858 | followers 0 | sync tree 5a:5d:16:f5:bd:74 (met 2000, ctr 100000)
+22:11:26.940 [awdld] 22:11:26 INFO : peers 1 | rx action 31, data 13 | tx action 48, data 14 | followers 1 | sync tree 56:ae:5b:b3:18:09 (met 2000, ctr 5000000)
+22:11:28.939 [awdld] 22:11:28 INFO : peers 1 | rx action 56, data 15 | tx action 96, data 21 | followers 1 | sync tree 56:ae:5b:b3:18:09 (met 2000, ctr 5000000)
+22:11:30.939 [awdld] 22:11:30 INFO : peers 1 | rx action 69, data 17 | tx action 145, data 30 | followers 1 | sync tree 56:ae:5b:b3:18:09 (met 2000, ctr 5000000)
+22:11:32.939 [awdld] 22:11:32 INFO : peers 1 | rx action 82, data 17 | tx action 193, data 32 | followers 1 | sync tree 56:ae:5b:b3:18:09 (met 2000, ctr 5000000)
+
+# 三、修复后（metric=1000，counter 每 3.146 秒加 1）：Mac 全程跟随
+22:15:28.269 [awdld] 22:15:28 INFO : peers changed master, now:
+22:15:28.269 [awdld] 22:15:28 INFO : peers 1 | rx action 6, data 21 | tx action 48, data 18 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100000)
+22:15:30.269 [awdld] 22:15:30 INFO : peers 1 | rx action 35, data 2371 (977 joined) | tx action 96, data 835 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100001)
+22:15:32.268 [awdld] 22:15:32 INFO : peers 1 | rx action 64, data 5407 (2335 joined) | tx action 145, data 1860 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100001)
+22:15:34.268 [awdld] 22:15:34 INFO : peers 1 | rx action 94, data 8349 (3625 joined) | tx action 193, data 2862 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100002)
+22:15:36.268 [awdld] 22:15:36 INFO : peers 1 | rx action 122, data 11351 (4940 joined) | tx action 241, data 3885 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100003)
+22:15:38.269 [awdld] 22:15:38 INFO : peers 1 | rx action 152, data 14201 (6125 joined) | tx action 289, data 4876 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100003)
+22:15:40.268 [awdld] 22:15:40 INFO : peers 1 | rx action 183, data 14870 (6434 joined) | tx action 338, data 5107 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100004)
+22:15:42.268 [awdld] 22:15:42 INFO : peers 1 | rx action 198, data 14872 (6434 joined) | tx action 386, data 5115 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100005)
+22:15:44.268 [awdld] 22:15:44 INFO : peers 1 | rx action 216, data 15737 (6770 joined) | tx action 434, data 5431 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100005)
+22:15:46.268 [awdld] 22:15:46 INFO : peers 1 | rx action 245, data 18118 (7666 joined) | tx action 482, data 6290 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100006)
+22:15:48.268 [awdld] 22:15:48 INFO : peers 1 | rx action 273, data 21160 (9038 joined) | tx action 531, data 7317 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100006)
+22:15:50.268 [awdld] 22:15:50 INFO : peers 1 | rx action 302, data 24211 (10412 joined) | tx action 579, data 8345 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100007)
+22:15:52.269 [awdld] 22:15:52 INFO : peers 1 | rx action 332, data 27273 (11811 joined) | tx action 627, data 9373 | followers 1 | sync tree 66:93:9b:a4:eb:75 (met 1000, ctr 100008)
+
+# 四、Mac -> DropBridge 20 MB 上传（同一位置、同一时段）
+修复前 metric=200  counter 固定: 1.381 1.276 1.257 1.261 1.216 MB/s
+修复前 metric=2000 counter 固定: 1.428 1.215 MB/s，随后一次 60 秒超时
+修复后 metric=1000 counter 心跳: 1.928 1.935 MB/s
+
+# 五、软重启（只重启 bridge/netd/awdld/receiver）后 Mac 的地址解析与 TCP 连接（Mac 时钟比 PC 慢约 2 秒）
+22:18:04.039 Add FE80:0000:0000:0000:DCBE:B5FF:FEE6:9A39 awdl0
+22:18:04.432   tcp ok FE80:0000:0000:0000:DCBE:B5FF:FEE6:9A39 0.392
+22:18:16.631 Rmv FE80:0000:0000:0000:DCBE:B5FF:FEE6:9A39 awdl0
+22:18:16.631 Add FE80:0000:0000:0000:9821:97FF:FE3A:E80A awdl0
+22:18:16.821   tcp ok FE80:0000:0000:0000:9821:97FF:FE3A:E80A 0.19
+22:18:36.658 Rmv FE80:0000:0000:0000:9821:97FF:FE3A:E80A awdl0
+22:18:36.658 Add FE80:0000:0000:0000:2C68:5FFF:FEB0:82AB awdl0
+22:18:37.071   tcp ok FE80:0000:0000:0000:2C68:5FFF:FEB0:82AB 0.414
+22:18:18.446 [sup] cmd soft
+22:18:18.753 [sup] soft chain up in 0.29s
+22:18:38.406 [sup] cmd soft
+22:18:38.844 [sup] soft chain up in 0.42s
+
+# 六、radio 初始化耗时：timeBeginPeriod(1) 前 41.71 秒，后 5.97 秒
+22:00:41.899 [sup] radio ready after 41.71s
+22:10:41.861 [sup] radio ready after 5.97s

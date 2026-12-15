@@ -20,6 +20,8 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <timeapi.h>
 
 #include <array>
 #include <atomic>
@@ -233,7 +235,11 @@ void on_rx(const Packet &packet, OutQueue &queue, FilterState &state,
 
 int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
     g_start = std::chrono::steady_clock::now();
+    const uint8_t home_channel = channel;
     auto logger = std::make_shared<Logger>();
+    // Bring-up is thousands of 1-2 ms waits. With the default Windows timer each
+    // one lasts up to 15.6 ms, which turned a few seconds of work into ~42 s.
+    timeBeginPeriod(1);
     const char *log_level = std::getenv("AIRBRIDGE_LOG_LEVEL");
     logger->set_level(log_level && std::strcmp(log_level, "warn") == 0
                           ? Logger::Level::Warn
@@ -733,6 +739,22 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
                  g_rx_filtered.load(), g_rx_queued.load(), g_rx_dropped.load());
 
     client_ready = false;
+    // AWDL hops to the social channel for one slot in sixteen, so a client that
+    // goes away there would leave the radio on channel 6: the next HELLO then
+    // announces 6 and awdld refuses to start until the radio is restarted. Go
+    // home first, while the RX loop still runs (the retune is confirmed through
+    // it). A failure leaves the channel unknown, so let the supervisor restart.
+    bool home_lost = false;
+    if (channel != home_channel && !rx_ended.load()) {
+        try {
+            radio->FastRetune(home_channel);
+            logger->warn("radio: client gone on channel {}; back on {}", channel, home_channel);
+            channel = home_channel;
+        } catch (const std::exception &error) {
+            logger->error("radio: return to channel {} failed: {}", home_channel, error.what());
+            home_lost = true;
+        }
+    }
     radio->StopRxLoop();
     // Bounded, like the accept-failure path: a worker that will not come back
     // must not hold the whole teardown hostage.
@@ -778,6 +800,11 @@ int run(uint8_t channel, int width_mhz, uint16_t port, bool skip_reset) {
         // another client. Exit through the common teardown (which skips a second
         // Stop) so the supervisor restarts the chain with a fresh bring-up.
         logger->warn("shutdown: device stopped to recover the rx worker; leaving accept loop");
+        exit_code = 7;
+        break;
+    }
+    if (home_lost || channel != home_channel) {
+        logger->warn("shutdown: radio is not on its home channel; leaving accept loop");
         exit_code = 7;
         break;
     }
