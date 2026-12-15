@@ -1,0 +1,21 @@
+# 2026-12-15 iPhone 实测（安装版 c004c88，信道 149 / 40 MHz；用户操作并确认收发均正常）
+# 摘自 supervisor.log / send.log / receiver.log；设备名、文件名、地址和传输编号已去掉。
+
+23:35:48.878 start chain args=149 40 chanseq=social join_us=400
+23:36:24.840 send: 1 file(s) to a device
+23:36:26.922 accepted; sending 1 file(s), 4.0 MB
+23:36:27.858 sent, at 4.3 MB/s                      <- 电脑 -> iPhone，4,197,888 B，0.9 s
+23:36:41.723 upload: sender announces 907264 bytes
+23:36:41.813 upload: 896133 bytes received          <- iPhone -> 电脑，约 0.1 s
+23:36:41.821 stored *.JPG
+23:36:53.895 refreshing the link: transfer finished
+23:36:54.215 link refreshed in 319 ms
+23:37:56.868 send: 1 file(s) to a device            <- 刷新之后再次发送
+23:38:10.141 accepted; sending 1 file(s), 4.0 MB
+23:38:11.651 sent, at 2.7 MB/s                      <- 4,197,888 B，1.5 s
+
+说明：
+- 苹果自带隔空投送接受了发送用的证书（data\keys\sending），两次都接受并收完。
+- 23:36:54 与 23:37:05 有一台设备回 certificate unknown，23:37:56 起的发送仍然成功；
+  日志分不清是另一台设备，还是同一台 iPhone 换了随机地址。
+- 文件只有 0.9 MB 和 4.2 MB，不足以代表大文件速度。待机唤醒、拔插网卡仍未测。
