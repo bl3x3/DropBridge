@@ -82,5 +82,13 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "settings test compile failed: $LASTEXITCODE" }
     & $settingsTest
     if ($LASTEXITCODE -ne 0) { throw "settings test failed: $LASTEXITCODE" }
+
+    $linkTest = Join-Path $outDir 'link_state_test.exe'
+    & $csc /nologo /target:exe /main:LinkStateTest "/out:$linkTest" @wpfArgument `
+        /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll $source `
+        (Join-Path $root 'src\supervisor\link_state_test.cs')
+    if ($LASTEXITCODE -ne 0) { throw "link state test compile failed: $LASTEXITCODE" }
+    & $linkTest
+    if ($LASTEXITCODE -ne 0) { throw "link state test failed: $LASTEXITCODE" }
 }
 

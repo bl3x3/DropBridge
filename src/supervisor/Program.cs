@@ -120,6 +120,61 @@ internal static class ChildJob
     }
 }
 
+/* Milliseconds this process has actually been running. Modern standby suspends
+ * desktop programs while DateTime, Stopwatch and even the "unbiased" interrupt
+ * time keep counting (checked 2026-12-15: 1.4 h of standby, no difference), so
+ * a start that fell asleep half-way looked hours late and a healthy radio
+ * looked silent. A long gap between two ticks is also how the tray notices that
+ * the PC slept: Windows does not reliably tell desktop programs. */
+internal static class AwakeClock
+{
+    private const int TickMilliseconds = 100;
+    // A tick this late was a suspension, not a busy machine.
+    private const long GapMilliseconds = 15000;
+    private static long _total;
+    private static int _gaps;
+
+    static AwakeClock()
+    {
+        var ticker = new Thread(delegate()
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            long last = 0;
+            while (true)
+            {
+                Thread.Sleep(TickMilliseconds);
+                long now = watch.ElapsedMilliseconds;
+                bool slept;
+                long credit = Credit(now - last, out slept);
+                last = now;
+                Interlocked.Add(ref _total, credit);
+                if (slept) Interlocked.Increment(ref _gaps);
+            }
+        });
+        ticker.IsBackground = true;
+        ticker.Priority = ThreadPriority.AboveNormal;
+        ticker.Start();
+    }
+
+    /// <summary>How much of the time between two ticks counts as running.</summary>
+    public static long Credit(long elapsed, out bool slept)
+    {
+        slept = elapsed >= GapMilliseconds;
+        return slept ? TickMilliseconds : elapsed;
+    }
+
+    public static long Milliseconds
+    {
+        get { return Interlocked.Read(ref _total); }
+    }
+
+    /// <summary>Grows by one each time this process was suspended.</summary>
+    public static int Gaps
+    {
+        get { return Thread.VolatileRead(ref _gaps); }
+    }
+}
+
 internal sealed class LogSink
 {
     private readonly object _gate = new object();
@@ -180,7 +235,7 @@ internal sealed class Child
     private readonly LogSink _log;
     private readonly Action<string> _lineSeen;
     private Process _process;
-    private long _lastOutputTicks = DateTime.UtcNow.Ticks;
+    private long _lastOutputAwake = AwakeClock.Milliseconds;
     private volatile bool _sawOutput;
 
     /// <summary>
@@ -188,9 +243,9 @@ internal sealed class Child
     /// ~5 s even when idle, so silence is the only reliable sign that it is stuck
     /// inside a USB call while still looking alive to the process table.
     /// </summary>
-    public DateTime LastOutputUtc
+    public double SilentSeconds
     {
-        get { return new DateTime(Interlocked.Read(ref _lastOutputTicks), DateTimeKind.Utc); }
+        get { return (AwakeClock.Milliseconds - Interlocked.Read(ref _lastOutputAwake)) / 1000.0; }
     }
 
     public Child(string name, string exe, string arguments,
@@ -260,7 +315,7 @@ internal sealed class Child
     private void OnLine(string line)
     {
         if (line == null) return;
-        Interlocked.Exchange(ref _lastOutputTicks, DateTime.UtcNow.Ticks);
+        Interlocked.Exchange(ref _lastOutputAwake, AwakeClock.Milliseconds);
         _sawOutput = true;
         _log.Write(Name, line);
         if (_lineSeen != null) _lineSeen(line);
@@ -310,13 +365,12 @@ internal sealed class Child
         // Poll instead of one long wait: a child that dies (or that StopAll
         // kills during an exit) never prints its ready line, and waiting the
         // full timeout for it held the start for up to 300 s.
-        DateTime started = DateTime.UtcNow;
-        DateTime deadline = started.AddMilliseconds(timeoutMilliseconds);
-        while (!Ready.Wait(500))
+        long started = AwakeClock.Milliseconds;
+        while (!Ready.Wait(100))
         {
-            if (HasExited || DateTime.UtcNow >= deadline) break;
-            if (firstOutputMilliseconds > 0 && !_sawOutput &&
-                (DateTime.UtcNow - started).TotalMilliseconds >= firstOutputMilliseconds)
+            long waited = AwakeClock.Milliseconds - started;
+            if (HasExited || waited >= timeoutMilliseconds) break;
+            if (firstOutputMilliseconds > 0 && !_sawOutput && waited >= firstOutputMilliseconds)
             {
                 error = Name + " " + SilentStartMarker + " for " + (firstOutputMilliseconds / 1000) +
                         " s after starting (USB stuck?)";
@@ -549,7 +603,12 @@ internal sealed class Supervisor
     {
         return new Dictionary<string, string>
         {
-            { "AWDL_ELECTION_METRIC", "200" },
+            // Apple compares the metric first. An iPhone or Mac runs with
+            // 510-541 while AirDrop is in use (65-115 when idle); above that
+            // range they follow this PC. The counter is only the starting
+            // value: awdld raises it every 3.1 s, which Apple takes as the
+            // root's heartbeat (patches/owl-airbridge.patch).
+            { "AWDL_ELECTION_METRIC", "1000" },
             { "AWDL_ELECTION_COUNTER", "100000" },
             { "AWDL_CHANSEQ", ChannelSequence == "social" ? "social" : null },
             { "AWDL_FOLLOW_MASTER_SEQ", null },
@@ -563,11 +622,57 @@ internal sealed class Supervisor
     public long FpsSamples { get; private set; }
 
     /* AWDL mastership: as the sync master the phone uses our all-149 MHz
-     * sequence and transfers are ~3x faster. An iPhone's election counter
-     * outranks ours if it ever wins, so the supervisor watches for the address
-     * in "sync master is now X" drifting away from "AWDL address X". */
+     * sequence and transfers are ~3x faster. "sync master is now X" is our own
+     * election; whether the peers agree is what Followers says. */
     public string SelfAddress { get; private set; }
     public string SyncMaster { get; private set; }
+
+    /* What the peers themselves say, from awdld's 2 s status line ("peers 2 |
+     * ... | followers 1 | ..."). Peers that are there but do not follow us
+     * listen in other slots than we send in: that is what made an iPhone stop
+     * listing this PC after a transfer. */
+    public int Peers { get; private set; }
+    public int Followers { get; private set; }
+    private long _ignoredSince = -1;
+
+    /// <summary>Awake seconds during which peers were around and none followed us.</summary>
+    public double IgnoredSeconds
+    {
+        get
+        {
+            long since = Interlocked.Read(ref _ignoredSince);
+            return since < 0 ? 0 : (AwakeClock.Milliseconds - since) / 1000.0;
+        }
+    }
+
+    private static int NumberAfter(string line, string marker)
+    {
+        int at = line.IndexOf(marker, StringComparison.Ordinal);
+        if (at < 0) return -1;
+        int value = 0, digits = 0;
+        for (int i = at + marker.Length; i < line.Length && char.IsDigit(line[i]) && digits < 6; i++, digits++)
+            value = value * 10 + (line[i] - '0');
+        return digits == 0 ? -1 : value;
+    }
+
+    internal void OnPeerStatus(string line)
+    {
+        int peers = NumberAfter(line, "peers "), followers = NumberAfter(line, "| followers ");
+        if (peers < 0 || followers < 0) return;
+        Peers = peers;
+        Followers = followers;
+        if (peers == 0 || followers > 0) Interlocked.Exchange(ref _ignoredSince, -1);
+        else Interlocked.CompareExchange(ref _ignoredSince, AwakeClock.Milliseconds, -1);
+    }
+
+    private void ForgetPeers()
+    {
+        Peers = 0;
+        Followers = 0;
+        SelfAddress = null;
+        SyncMaster = null;
+        Interlocked.Exchange(ref _ignoredSince, -1);
+    }
 
     public bool LostMastership
     {
@@ -619,7 +724,9 @@ internal sealed class Supervisor
         if (at >= 0)
         {
             SyncMaster = AddressAfter(line, at + masterMarker.Length);
+            return;
         }
+        OnPeerStatus(line);
     }
 
     private static string AddressAfter(string line, int start)
@@ -757,11 +864,14 @@ internal sealed class Supervisor
             _root, "receiving as", _log, OnReceiverLine);
     }
 
-    /* Q51 workaround. After a finished upload the phone keeps the AWDL link up
-     * but stops sending us data frames, so it no longer lists this PC until the
-     * chain is restarted (which also gives awdld a fresh random address that
-     * the phone treats as a new device). The receiver's access-log lines tell
-     * the tray when a transfer ended and whether another one is under way. */
+    /* Q51: after a finished upload the phone kept the AWDL link up but stopped
+     * sending us data frames, so it no longer listed this PC. The likely cause is
+     * fixed (awdld never raised its election counter, so Apple devices stopped
+     * following it after ~10 s); a Mac has since taken 14 transfers in a row
+     * without a refresh. Not yet confirmed with an iPhone, so the tray still
+     * gives awdld a fresh address after a transfer, which now takes ~0.5 s. The
+     * receiver's access-log lines say when a transfer ended and whether another
+     * one is under way. */
     private long _transferEndTicks;
     private long _transferActivityTicks;
     private int _uploading;
@@ -786,8 +896,36 @@ internal sealed class Supervisor
         }
     }
 
+    /// <summary>Raised on the receiver's reader thread with the stored file's path.</summary>
+    public event Action<string> FileStored;
+
+    /* The receiver names each file it has finished writing, percent-encoded:
+     *     2026-12-15 22:00:00,123 INFO @stored IMG_0001.HEIC
+     * Watching the folder instead announced every download and temporary file of
+     * whoever else writes to it. Part of the name comes from the sender, so only
+     * a plain name that exists in the received folder counts. */
+    private const string StoredMarker = " INFO @stored ";
+
+    public static string StoredName(string line)
+    {
+        int at = line.IndexOf(StoredMarker, StringComparison.Ordinal);
+        // The marker follows the time stamp; further in it is part of a name.
+        if (at < 0 || at > 30) return null;
+        string name = Uri.UnescapeDataString(line.Substring(at + StoredMarker.Length).Trim());
+        if (name.Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+        return name;
+    }
+
     private void OnReceiverLine(string line)
     {
+        string stored = StoredName(line);
+        if (stored != null)
+        {
+            string path = Path.Combine(ReceivedDirectory, stored);
+            Action<string> handler = FileStored;
+            if (handler != null && File.Exists(path)) handler(path);
+            return;
+        }
         long now = DateTime.UtcNow.Ticks;
         // Access-log form: 127.0.0.1 "POST /Upload HTTP/1.1" 200 -  (any status ends it)
         if (line.IndexOf("\"POST /Upload ", StringComparison.Ordinal) >= 0)
@@ -828,7 +966,7 @@ internal sealed class Supervisor
         {
             if (child.Name != name) continue;
             if (child.HasExited) return -1;
-            return (DateTime.UtcNow - child.LastOutputUtc).TotalSeconds;
+            return child.SilentSeconds;
         }
         return -1;
     }
@@ -855,7 +993,7 @@ internal sealed class Supervisor
     }
 
     // The receiver is the only backend that can be replaced without touching the
-    // radio (which needs ~40 s to re-initialise). Any other death still means a
+    // radio (which needs ~6 s to re-initialise). Any other death still means a
     // full restart.
     public bool RestartReceiver(out string error)
     {
@@ -890,13 +1028,12 @@ internal sealed class Supervisor
     }
 
     // A stale instance holding a port is the most common start failure; report
-    // it before the radio is touched instead of after a 40 s init.
+    // it before the radio is touched instead of after its init.
     private static string PortProblem()
     {
         var ports = new List<int> { 49876, 49877, 8771, 15353 };
-        // --allow-send makes netd listen on 8772 too; a stale holder there
-        // would otherwise only show up as a silent outbound-proxy failure.
-        if (AllowSend) ports.Add(8772);
+        // 8772, the sending proxy, is left out: without it only sending fails,
+        // and the send window says so. Receiving must not wait for it.
         foreach (int port in ports)
         {
             try
@@ -1024,25 +1161,8 @@ internal sealed class Supervisor
                   System.Diagnostics.Process.GetCurrentProcess().Id.ToString() },
             },
             _root, "listening on 127.0.0.1:49876", _log, OnChildLine);
-        var bridge = new Child("bridge", BridgePath(), "",
-            null, _root, "waiting for awdld", _log);
-        var netd = new Child("netd", NetdPath(), "",
-            new Dictionary<string, string>
-            {
-                { "AWDL_NETD_MDNS_PROXY", "1" },
-                { "AWDL_NETD_ADDR_FILE", AddressFile() },
-                { "AWDL_NETD_OUTBOUND", AllowSend ? "8772" : null },
-            }, _root, "waiting for awdld", _log);
-        // As the AWDL sync master the phone keeps its data in our 149 MHz slots
-        // and throughput roughly doubles; as a slave it only uses ~2/16 slots.
-        // The counter decides the election before the metric (OWL never raises
-        // its own counter, an iPhone's grows every 3.14 s of mastership), so a
-        // fixed high value keeps us master for the whole session.
-        var awdld = new Child("awdld", AwdldPath(), AwdldArguments, AwdldEnvironment(),
-            _root, "host interface", _log, OnChildLine);
-        var receiver = NewReceiver();
-
-        Child[] chain = { radio, bridge, netd, awdld, receiver };
+        var chain = new List<Child> { radio };
+        chain.AddRange(NewLink());
         lock (_childrenLock)
         {
             if (_shutdown)
@@ -1058,11 +1178,41 @@ internal sealed class Supervisor
             _children.Clear();
             _children.AddRange(chain);
         }
+        if (!StartInOrder(chain, readyTimeoutSeconds, out error))
+        {
+            StopAll();
+            return false;
+        }
+        Running = true;
+        return true;
+    }
 
+    // Everything but the radio, in start order.
+    private List<Child> NewLink()
+    {
+        ForgetPeers();
+        var bridge = new Child("bridge", BridgePath(), "",
+            null, _root, "waiting for awdld", _log);
+        var netd = new Child("netd", NetdPath(), "",
+            new Dictionary<string, string>
+            {
+                { "AWDL_NETD_MDNS_PROXY", "1" },
+                { "AWDL_NETD_ADDR_FILE", AddressFile() },
+                { "AWDL_NETD_OUTBOUND", AllowSend ? "8772" : null },
+            }, _root, "waiting for awdld", _log);
+        // As the AWDL sync master the phone keeps its data in our 149 MHz slots
+        // and throughput roughly doubles; as a slave it only uses ~2/16 slots.
+        var awdld = new Child("awdld", AwdldPath(), AwdldArguments, AwdldEnvironment(),
+            _root, "host interface", _log, OnChildLine);
+        return new List<Child> { bridge, netd, awdld, NewReceiver() };
+    }
+
+    private bool StartInOrder(List<Child> chain, int readyTimeoutSeconds, out string error)
+    {
+        error = null;
         int timeout = readyTimeoutSeconds * 1000;
         foreach (Child child in chain)
         {
-            bool launched;
             lock (_childrenLock)
             {
                 // StopAll (exit, or another restart) may have taken the chain
@@ -1071,48 +1221,14 @@ internal sealed class Supervisor
                 if (_shutdown || !_children.Contains(child))
                 {
                     error = "start cancelled";
-                    launched = false;
-                }
-                else
-                {
-                    launched = child.Start(out error);
-                }
-            }
-            if (!launched)
-            {
-                StopAll();
-                return false;
-            }
-            if (child == receiver)
-            {
-                DateTime deadline = DateTime.UtcNow.AddSeconds(readyTimeoutSeconds);
-                string stopped = null;
-                while (!File.Exists(AddressFile()) && DateTime.UtcNow < deadline)
-                {
-                    // Same as WaitReady: a dead netd/receiver or an exit must
-                    // not hold the start for the full timeout.
-                    if (netd.HasExited) stopped = "netd exited before writing its address file";
-                    else if (receiver.HasExited) stopped = "receiver exited before it was ready";
-                    else
-                    {
-                        lock (_childrenLock)
-                        {
-                            if (_shutdown || !_children.Contains(child)) stopped = "start cancelled";
-                        }
-                    }
-                    if (stopped != null) break;
-                    Thread.Sleep(250);
-                }
-                if (!File.Exists(AddressFile()))
-                {
-                    error = stopped ?? "awdl_netd address file never appeared";
-                    StopAll();
                     return false;
                 }
+                if (!child.Start(out error)) return false;
             }
-            int childTimeout = child == awdld ? Math.Max(timeout, 90000) : timeout;
+            if (child.Name == "receiver" && !WaitAddressFile(chain, child, timeout, out error)) return false;
+            int childTimeout = child.Name == "awdld" ? Math.Max(timeout, 90000) : timeout;
             int firstOutput = 0;
-            if (child == radio)
+            if (child.Name == "radio")
             {
                 // A firmware boot failure retries for ~80 s before the next
                 // attempt; 180 s ran out mid-retry once.
@@ -1121,12 +1237,92 @@ internal sealed class Supervisor
                 // a radio stuck before its first USB transfer completes.
                 firstOutput = 30000;
             }
-            if (!child.WaitReady(childTimeout, firstOutput, out error))
+            if (!child.WaitReady(childTimeout, firstOutput, out error)) return false;
+        }
+        return true;
+    }
+
+    private bool WaitAddressFile(List<Child> chain, Child receiver, int timeoutMilliseconds, out string error)
+    {
+        error = null;
+        Child netd = chain.Find(delegate(Child child) { return child.Name == "netd"; });
+        long started = AwakeClock.Milliseconds;
+        while (!File.Exists(AddressFile()))
+        {
+            // Same as WaitReady: a dead netd/receiver or an exit must not hold
+            // the start for the full timeout.
+            if (netd != null && netd.HasExited) error = "netd exited before writing its address file";
+            else if (receiver.HasExited) error = "receiver exited before it was ready";
+            else if (AwakeClock.Milliseconds - started >= timeoutMilliseconds) error = "awdl_netd address file never appeared";
+            else
             {
-                StopAll();
+                lock (_childrenLock)
+                {
+                    if (_shutdown || !_children.Contains(receiver)) error = "start cancelled";
+                }
+            }
+            if (error != null) return false;
+            Thread.Sleep(50);
+        }
+        return true;
+    }
+
+    /// <summary>The radio process is up, so RestartLink can keep it.</summary>
+    public bool RadioAlive
+    {
+        get
+        {
+            foreach (Child child in Snapshot())
+            {
+                if (child.Name == "radio") return child.Ready.IsSet && !child.HasExited;
+            }
+            return false;
+        }
+    }
+
+    /* Restart everything except the radio: measured 0.3-0.5 s, against 6 s (42 s
+     * before the timer fix) for the whole chain. The radio accepts a new client
+     * without another bring-up. awdld takes a new random address, so a peer that
+     * had stopped listening to the old one starts over; a Mac was connected to
+     * the new address 0.4 s later. */
+    public bool RestartLink(out string error)
+    {
+        error = null;
+        if (!RadioAlive)
+        {
+            error = "the radio is not running";
+            return false;
+        }
+        var old = new List<Child>();
+        lock (_childrenLock)
+        {
+            if (_shutdown)
+            {
+                error = "shutting down";
                 return false;
             }
+            for (int index = _children.Count - 1; index >= 0; index--)
+            {
+                if (_children[index].Name == "radio") continue;
+                old.Add(_children[index]);
+                _children.RemoveAt(index);
+            }
         }
+        foreach (Child child in old) child.Stop(5000);
+        if (File.Exists(AddressFile())) File.Delete(AddressFile());
+        List<Child> link = NewLink();
+        lock (_childrenLock)
+        {
+            if (_shutdown)
+            {
+                error = "shutting down";
+                return false;
+            }
+            _children.AddRange(link);
+        }
+        // 20 s: a healthy restart takes well under one, and the caller falls
+        // back to a full restart.
+        if (!StartInOrder(link, 20, out error)) return false;
         Running = true;
         return true;
     }
@@ -1767,11 +1963,12 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem _autostart;
     private readonly System.Windows.Forms.Timer _watchdog;
     private SynchronizationContext _ui;
-    private FileSystemWatcher _watcher;
-    private bool _reportedExit;
     private int _slowSamples;
-    private bool _slowWarned;
-    private bool _masterWarned;
+    // This transfer ran at a degraded rate: restart the radio once it is over.
+    private bool _slowTransfer;
+    private DateTime _lastSlowResetUtc = DateTime.MinValue;
+    private bool _masterLogged;
+    private bool _ignoredLogged;
     private int _starting;
     private readonly object _startGate = new object();
     // Set by a user-requested start that arrives while an automatic retry is
@@ -1798,7 +1995,17 @@ internal sealed class TrayApp : ApplicationContext
     // Receiver-only restarts in the current 10-minute window.
     private int _receiverRestarts;
     private DateTime _receiverWindowStart = DateTime.MinValue;
-    private bool _gaveUp;
+    // Starting cannot work until the user acts (driver, reserved port).
+    private bool _blocked;
+    // The card is unplugged: start again as soon as it is back.
+    private bool _waitingForCard;
+    private int _cardPolling;
+    // One balloon per outage, not one per retry.
+    private bool _failureShown;
+    // Power events: the radio was told to stop because the PC is going to sleep.
+    private bool _suspended;
+    private long _suspendedAt;
+    private int _seenGaps = AwakeClock.Gaps;
     private Process _beacon;
     private bool _beaconWanted = true;
     private ToolStripMenuItem _beaconItem;
@@ -1850,16 +2057,14 @@ internal sealed class TrayApp : ApplicationContext
             delegate { ToggleRefreshAfterTransfer(); })
         {
             Checked = _prefs.RefreshAfterTransfer,
-            ToolTipText = "每次收完文件约 10 秒后自动重启后端（约 45 秒），解决手机传一次后就看不到本机的问题",
+            ToolTipText = "每次收完文件约 10 秒后在后台刷新一次连接（不到 1 秒），避免手机传一次后看不到本机",
         };
         menu.Items.Add(_refreshItem);
-        menu.Items.Add(new ToolStripMenuItem("重新启动后端", null, delegate { StartBackends(); }));
-        menu.Items.Add(new ToolStripMenuItem("重置链路", null, delegate
-        {
-            _slowSamples = 0;
-            _slowWarned = false;
-            RequestStart(false);
-        }));
+        menu.Items.Add(new ToolStripMenuItem("刷新连接（约 1 秒）", null,
+            delegate { RequestLinkRefresh("asked from the menu", true); })
+        { ToolTipText = "手机看不到本机时先点这个；不重新初始化网卡" });
+        menu.Items.Add(new ToolStripMenuItem("重新启动后端（约 10 秒）", null, delegate { StartBackends(); })
+        { ToolTipText = "连同网卡一起重新初始化" });
         menu.Items.Add(new ToolStripMenuItem("退出", null, delegate { Exit(); }));
 
         _taskbarLight = TrayIcons.TaskbarIsLight();
@@ -1897,14 +2102,32 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         Application.Idle += CaptureContext;
-        StartWatcher();
+        _supervisor.FileStored += delegate(string path)
+        {
+            // Raised on the receiver's reader thread, which must keep reading.
+            var worker = new Thread(delegate() { OnFileStored(path); });
+            worker.IsBackground = true;
+            worker.Start();
+        };
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
         StartBackends();
         StartFirstRunCheck();
         OfferAutostartOnce();
         StartBeacon();
 
         _watchdog = new System.Windows.Forms.Timer { Interval = 5000 };
-        _watchdog.Tick += delegate { CheckSilence(); CheckChildren(); CheckBeacon(); CheckRefreshAfterTransfer(); };
+        _watchdog.Tick += delegate
+        {
+            CheckWake();
+            if (_suspended) return;
+            CheckSilence();
+            CheckChildren();
+            CheckBeacon();
+            CheckRefreshAfterTransfer();
+            CheckCard();
+            if (_supervisor.Uploading) KeepAwake();
+        };
         _watchdog.Start();
 
         if (autoExitSeconds > 0)
@@ -1973,120 +2196,18 @@ internal sealed class TrayApp : ApplicationContext
         if (previous != null && !ReferenceEquals(previous, SystemIcons.Application)) previous.Dispose();
     }
 
-    /* Q67: python's tempfile.TemporaryFile() creates "tmp" + random lowercase
-     * chars in the destination folder, and the receiver uses one per upload.
-     * They showed up as "收到文件：tmpXXXX (0 KB)". Names vary in length, so also
-     * treat a dotless 8-12 char lowercase name that is still empty as a temp. */
-    private static readonly System.Text.RegularExpressions.Regex TemporaryReceive =
-        new System.Text.RegularExpressions.Regex("^[a-z0-9]{8,12}$",
-            System.Text.RegularExpressions.RegexOptions.Compiled);
-
-    private static bool IsTemporaryReceiveName(string name, long size)
+    private void OnFileStored(string fullPath)
     {
-        if (string.IsNullOrEmpty(name)) return false;
-        if (name.IndexOf('.') >= 0) return false;
-        bool tempPrefix = name.StartsWith("tmp", StringComparison.OrdinalIgnoreCase);
-        bool emptyRandom = size == 0 && TemporaryReceive.IsMatch(name);
-        return tempPrefix || emptyRandom;
-    }
-
-    private void StartWatcher()
-    {
+        string name = Path.GetFileName(fullPath);
+        long size;
         try
         {
-            // Q65: the received folder can be anywhere, and may not exist yet.
-            try
-            {
-                Directory.CreateDirectory(_supervisor.ReceivedDirectory);
-            }
-            catch (Exception)
-            {
-            }
-            _watcher = new FileSystemWatcher(_supervisor.ReceivedDirectory)
-            {
-                IncludeSubdirectories = false,
-                EnableRaisingEvents = true,
-            };
-            _watcher.Created += delegate(object sender, FileSystemEventArgs args)
-            {
-                // Created fires when the file is opened, not when it is done;
-                // waiting for the upload must not block the watcher's own
-                // callback thread, so each file gets its own short-lived thread.
-                var waiter = new Thread(delegate() { OnFileCreated(args.FullPath, args.Name); });
-                waiter.IsBackground = true;
-                waiter.Start();
-            };
+            size = new FileInfo(fullPath).Length;
         }
-        catch (Exception error)
+        catch (IOException)
         {
-            _supervisor.LastError = "cannot watch received folder: " + error.Message;
+            return; // Moved or deleted already.
         }
-    }
-
-    /* Wait until a newly created file has stopped growing and no writer holds it
-     * open. Returns its size, or -1 if it vanished (e.g. a temp file that was
-     * renamed or deleted). Gives up after `limit` and reports what is there. */
-    private static long WaitUntilWritten(string path, TimeSpan limit)
-    {
-        DateTime deadline = DateTime.UtcNow + limit;
-        long last = -1;
-        Thread.Sleep(300);
-        while (true)
-        {
-            long size;
-            try
-            {
-                var info = new FileInfo(path);
-                if (!info.Exists) return -1;
-                size = info.Length;
-            }
-            catch (IOException)
-            {
-                size = last;
-            }
-            if (size == last && size >= 0)
-            {
-                try
-                {
-                    // Succeeds only once the receiver has closed its write handle.
-                    using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) { }
-                    return size;
-                }
-                catch (FileNotFoundException)
-                {
-                    return -1;
-                }
-                catch (IOException)
-                {
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    return size;
-                }
-            }
-            if (DateTime.UtcNow >= deadline) return size;
-            last = size;
-            Thread.Sleep(500);
-        }
-    }
-
-    private void OnFileCreated(string fullPath, string name)
-    {
-        // Q64: our own still copies must not bounce back as "new files".
-        if (name.EndsWith("-still.jpg", StringComparison.OrdinalIgnoreCase)) return;
-        // Q67: the receiver writes each upload through a tempfile in the
-        // destination folder (dotless random name, empty while uploading).
-        // Those appeared as "收到文件：tmpXXXX (0 KB)" toasts. A dotless tmp*
-        // name is always one; skip it before waiting on it.
-        if (name.IndexOf('.') < 0 && name.StartsWith("tmp", StringComparison.OrdinalIgnoreCase)) return;
-        // Office lock files ("~$name.docx") show up when the received folder is
-        // one the user also works in, such as Downloads. AirDrop never makes them.
-        if (name.StartsWith("~$", StringComparison.Ordinal)) return;
-        long size = WaitUntilWritten(fullPath, TimeSpan.FromMinutes(30));
-        // Vanished while we waited (renamed temp, deleted) -> nothing to show.
-        if (size < 0) return;
-        // A still-empty dotless random name is the receiver's upload temp.
-        if (IsTemporaryReceiveName(name, size)) return;
         // Stays on this worker: the toast helper is a PowerShell launch that
         // can take seconds and must not freeze the tray (ShowReceived posts
         // its balloons to the UI thread itself).
@@ -2582,29 +2703,96 @@ internal sealed class TrayApp : ApplicationContext
         LogLine("refresh after transfer " + (_prefs.RefreshAfterTransfer ? "on" : "off"));
         _icon.ShowBalloonTip(3000, _icon.Text,
             _prefs.RefreshAfterTransfer
-                ? "已开启：每次收完文件会自动刷新连接（约 45 秒）"
-                : "已关闭：传完后如果手机看不到本机，请手动点「重新启动后端」",
+                ? "已开启：每次收完文件会在后台刷新一次连接（不到 1 秒）"
+                : "已关闭：传完后如果手机看不到本机，请手动点「刷新连接」",
             ToolTipIcon.Info);
     }
 
-    /* Q51 workaround: the phone stops finding us after a finished upload and only
-     * a full restart brings it back. Once an upload has ended and the receiver
-     * has been quiet for RefreshQuietSeconds (a follow-up batch postpones it),
-     * restart the chain the same way the tray menu's 重新启动后端 does. */
+    /* Q51: once an upload has ended and the receiver has been quiet for
+     * RefreshQuietSeconds (a follow-up batch postpones it), give the link a fresh
+     * address. It takes about half a second and says nothing; a transfer that ran
+     * at a degraded rate restarts the radio as well, at most every 10 minutes. */
     private void CheckRefreshAfterTransfer()
     {
-        if (!_prefs.RefreshAfterTransfer || _exiting) return;
-        if (!_supervisor.Running || _gaveUp || ChangeInProgress) return;
+        if (_exiting || !_supervisor.Running || ChangeInProgress) return;
+        if (!_prefs.RefreshAfterTransfer && !_slowTransfer) return;
         DateTime ended = _supervisor.TransferEndUtc;
         if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
         if (_supervisor.Uploading) return;
         DateTime last = _supervisor.TransferActivityUtc;
         if (last < ended) last = ended;
         if ((DateTime.UtcNow - last).TotalSeconds < RefreshQuietSeconds) return;
-        _supervisor.Log("transfer finished; refreshing the link so the phone can find this PC again (Q51)");
-        _icon.ShowBalloonTip(4000, _icon.Text,
-            "传输完成，正在刷新连接（约 45 秒），之后可以继续发送。", ToolTipIcon.Info);
-        RequestStart(false);
+        bool resetRadio = _slowTransfer && (DateTime.UtcNow - _lastSlowResetUtc).TotalMinutes >= 10;
+        _slowTransfer = false;
+        if (resetRadio)
+        {
+            _lastSlowResetUtc = DateTime.UtcNow;
+            _supervisor.Log("transfer finished at a low link rate; restarting the radio");
+            RequestStart(false, true);
+            return;
+        }
+        RequestLinkRefresh("transfer finished", false);
+    }
+
+    /* Replace everything but the radio (Supervisor.RestartLink, ~0.5 s). Falls
+     * back to the full restart when the radio is gone or the link does not come
+     * back. `announce` tells the user, who then asked for it. */
+    private void RequestLinkRefresh(string reason, bool announce)
+    {
+        if (_exiting) return;
+        if (!_supervisor.RadioAlive)
+        {
+            RequestStart(false, !announce);
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0) return;
+        _supervisor.Log("refreshing the link: " + reason);
+        _status.Text = "状态：正在刷新连接…";
+        var worker = new Thread(delegate()
+        {
+            bool refreshed = false;
+            string error = null;
+            Stopwatch took = Stopwatch.StartNew();
+            try
+            {
+                lock (_startGate) refreshed = _supervisor.RestartLink(out error);
+            }
+            catch (Exception problem)
+            {
+                error = problem.Message;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _starting, 0);
+            }
+            if (_exiting) return;
+            _supervisor.Log(refreshed
+                ? "link refreshed in " + took.ElapsedMilliseconds + " ms"
+                : "link refresh failed: " + error);
+            Ui(delegate
+            {
+                if (_exiting) return;
+                if (!refreshed)
+                {
+                    RequestStart(false, !announce);
+                    return;
+                }
+                _chainReadyUtc = DateTime.UtcNow;
+                _status.Text = RunningText();
+                if (announce)
+                {
+                    _icon.ShowBalloonTip(3000, _icon.Text,
+                        "连接已刷新，可以在手机上发送了。", ToolTipIcon.Info);
+                }
+            });
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+
+    private string RunningText()
+    {
+        return "状态：运行中（" + _supervisor.BandText + "）";
     }
 
     /* Q64: toggles the automatic still copy for Live Photos / HEIC files. */
@@ -2654,7 +2842,6 @@ internal sealed class TrayApp : ApplicationContext
                             return;
                         }
                         // Saved: the setting is live even if the restart failed.
-                        RestartWatcher();
                         _folderItem.Text = "接收文件夹：" + ShortPath(_supervisor.ReceivedDirectory) + "…";
                         if (error != null)
                         {
@@ -2722,23 +2909,6 @@ internal sealed class TrayApp : ApplicationContext
         string root = Path.GetPathRoot(path) ?? "";
         string shortened = root + "…\\" + leaf;
         return shortened.Length <= 42 ? shortened : "…\\" + leaf;
-    }
-
-    private void RestartWatcher()
-    {
-        try
-        {
-            if (_watcher != null)
-            {
-                _watcher.EnableRaisingEvents = false;
-                _watcher.Dispose();
-                _watcher = null;
-            }
-        }
-        catch (Exception)
-        {
-        }
-        StartWatcher();
     }
 
     /* Q62: the receiver reads {"do": "set", "name": ...} from stdin, so the new
@@ -2894,9 +3064,9 @@ internal sealed class TrayApp : ApplicationContext
     private int NextBackoffSeconds()
     {
         // Only a chain that stayed up for 10 minutes after its last successful
-        // start earns a fresh budget. A fixed 10-minute window let slow
+        // start goes back to quick retries. A fixed 10-minute window let slow
         // failures (a hung radio costs ~5 min per attempt) and chains that
-        // die seconds after "ready" restart forever.
+        // die seconds after "ready" restart at full speed forever.
         if (_lastStartedUtc != DateTime.MinValue &&
             (DateTime.UtcNow - _lastStartedUtc).TotalMinutes >= 10)
         {
@@ -2905,14 +3075,21 @@ internal sealed class TrayApp : ApplicationContext
         _lastStartedUtc = DateTime.MinValue;
         _failures++;
         _supervisor.Log("restart attempt " + _failures);
-        if (_failures > 5) return -1;
         if (_failures <= 1) return 1;
         if (_failures <= 2) return 5;
-        return 30;
+        // Never stop for good: the usual cause of a row of failures is a card
+        // without power during standby, and that ends without anyone clicking.
+        return _failures <= 5 ? 30 : 120;
     }
 
     // One start at a time: menu clicks and watchdog restarts must not race.
     private void RequestStart(bool automatic)
+    {
+        RequestStart(automatic, automatic);
+    }
+
+    // `quiet`: no balloon when it works, and none for the first failures.
+    private void RequestStart(bool automatic, bool quiet)
     {
         if (_exiting) return;
         if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0)
@@ -2936,6 +3113,9 @@ internal sealed class TrayApp : ApplicationContext
             _failures = 0;
             _receiverRestarts = 0;
         }
+        _blocked = false;
+        _waitingForCard = false;
+        if (!quiet) _failureShown = false;
         _status.Text = automatic ? "状态：正在重启后端…" : "状态：启动中…";
         var worker = new Thread(delegate()
         {
@@ -2945,18 +3125,6 @@ internal sealed class TrayApp : ApplicationContext
             try
             {
                 int delay = automatic ? NextBackoffSeconds() : 0;
-                if (delay < 0)
-                {
-                    Ui(delegate
-                    {
-                        _gaveUp = true;
-                        _status.Text = "状态：多次失败，已停止";
-                        _icon.ShowBalloonTip(10000, _icon.Text,
-                            "后端反复失败，已停止自动重启。请查看日志后从托盘菜单重试。",
-                            ToolTipIcon.Error);
-                    });
-                    return;
-                }
                 if (delay > 0) _skipBackoff.WaitOne(delay * 1000);
                 if (_exiting) return;
                 lock (_startGate)
@@ -2983,18 +3151,18 @@ internal sealed class TrayApp : ApplicationContext
                 if (_exiting) return;
                 if (started)
                 {
-                    _reportedExit = false;
-                    _gaveUp = false;
+                    bool hadFailed = _failureShown;
+                    _failureShown = false;
                     _silentStarts = 0;
                     _lastStartedUtc = DateTime.UtcNow;
                     _chainReadyUtc = _lastStartedUtc;
-                    _status.Text = "状态：运行中（" + _supervisor.BandText + "）";
-                    if (automatic)
+                    _status.Text = RunningText();
+                    if (hadFailed)
                     {
                         _icon.ShowBalloonTip(4000, _icon.Text,
-                            "后端已自动恢复。", ToolTipIcon.Info);
+                            "已自动恢复，可以在手机上发送了。", ToolTipIcon.Info);
                     }
-                    else
+                    else if (!quiet)
                     {
                         _icon.ShowBalloonTip(3000, _icon.Text,
                             "接收已就绪，可以在手机上发送了。", ToolTipIcon.Info);
@@ -3012,6 +3180,7 @@ internal sealed class TrayApp : ApplicationContext
                         // The reservation lasts until WinNAT restarts or the next
                         // boot, so no automatic retry: offer the one-time fix.
                         _status.Text = "状态：端口被 Windows 保留，未启动";
+                        _blocked = true;
                         OfferPortReservation();
                         return;
                     }
@@ -3022,7 +3191,15 @@ internal sealed class TrayApp : ApplicationContext
                         // Windows Update put Realtek's back): every retry would
                         // fail the same way, so offer the fix instead.
                         _status.Text = "状态：网卡驱动不对，未启动";
+                        _blocked = true;
                         OfferDriverRepair();
+                        return;
+                    }
+                    if (service == null)
+                    {
+                        _status.Text = "状态：没找到网卡，插上后自动恢复";
+                        _waitingForCard = true;
+                        ShowFailure("没找到 RTL8821CU 网卡。插上后会自动恢复，不用重启程序。");
                         return;
                     }
                     _status.Text = "状态：启动失败，稍后自动重试";
@@ -3032,19 +3209,16 @@ internal sealed class TrayApp : ApplicationContext
                         // Twice in a row the radio never got past its first USB
                         // call: only a replug has cleared that so far.
                         _status.Text = "状态：网卡没响应，请拔插";
-                        _icon.ShowBalloonTip(10000, "DropBridge 启动失败",
-                            "网卡没有响应。请把网卡拔下来、重新插上，程序会自动重试。",
-                            ToolTipIcon.Error);
+                        ShowFailure("网卡没有响应。请把网卡拔下来、重新插上，程序会自动重试。");
                     }
-                    else
+                    else if (!quiet || _failures >= 3)
                     {
-                        _icon.ShowBalloonTip(8000, "DropBridge 启动失败", error,
-                            ToolTipIcon.Error);
+                        ShowFailure("启动失败，正在自动重试。原因：" + error);
                     }
                     // The radio sometimes fails several firmware boots
                     // in a row; retry with the usual backoff instead of
                     // waiting for the user to click 重新启动.
-                    if (!_gaveUp) RequestStart(true);
+                    RequestStart(true);
                 }
             });
         });
@@ -3052,62 +3226,162 @@ internal sealed class TrayApp : ApplicationContext
         worker.Start();
     }
 
+    // One balloon per outage; it is cleared when the chain runs again.
+    private void ShowFailure(string text)
+    {
+        if (_failureShown) return;
+        _failureShown = true;
+        _icon.ShowBalloonTip(8000, "DropBridge", text, ToolTipIcon.Warning);
+    }
+
     // Below this a sample is light traffic, not a transfer (slow transfers
     // measured 190-280 frames/s, /Discover alone a handful).
     private const double SlowRateFloor = 100;
     private long _lastFpsSample;
 
-    /* Measured 2026-10-28: a healthy transfer sits near 700-850 frames/s,
-     * the slow ones near 190-280 with the same loss. Two consecutive low
-     * samples warn once; the tray's 重置链路 restarts the radio, which is the
-     * only thing that recovered a degraded chip so far. */
-    private void WatchLinkRate()
+    /* Nothing here interrupts the user: each of these used to raise a warning
+     * asking for a manual 重置链路 in the middle of a transfer that went on to
+     * finish. They are logged, and a degraded rate is dealt with once the
+     * transfer is over (CheckRefreshAfterTransfer).
+     *
+     * Measured 2026-12-15: a healthy transfer sits near 500-1000 frames/s; a
+     * degraded chip near 190-280 with the same loss (2026-10-28). */
+    private void WatchLink()
     {
-        // Losing the AWDL mastership explains most slow transfers better than a
-        // low frame rate does: with the phone as master only ~2/16 slots carry
-        // our data.
-        if (_supervisor.LostMastership && !_masterWarned)
+        if (_supervisor.LostMastership && !_masterLogged)
         {
-            _masterWarned = true;
-            _supervisor.Log("AWDL mastership lost: sync master " + _supervisor.SyncMaster +
+            _masterLogged = true;
+            _supervisor.Log("another device is the AWDL sync master: " + _supervisor.SyncMaster +
                             ", self " + _supervisor.SelfAddress);
-            _icon.ShowBalloonTip(8000, _icon.Text,
-                "同步主控被对方的手机接管，速度会明显下降。可从托盘菜单选“重置链路”后重试。",
-                ToolTipIcon.Warning);
         }
         else if (!_supervisor.LostMastership)
         {
-            _masterWarned = false;
+            _masterLogged = false;
+        }
+        double ignored = _supervisor.IgnoredSeconds;
+        if (ignored >= 30 && !_ignoredLogged)
+        {
+            _ignoredLogged = true;
+            _supervisor.Log("no peer has followed this PC for " + (int)ignored + " s (" +
+                            _supervisor.Peers + " in range)");
+        }
+        else if (ignored < 30)
+        {
+            _ignoredLogged = false;
         }
         if (_supervisor.FpsSamples == 0 || _supervisor.Fps <= 0) return;
         // The radio samples every ~5 s, like this tick: count each sample
-        // once, or one slow sample seen on two ticks already warns.
+        // once, or one slow sample seen on two ticks already counts as two.
         long sample = _supervisor.FpsSamples;
         if (sample == _lastFpsSample) return;
         _lastFpsSample = sample;
-        if (_supervisor.Fps < SlowRateFloor)
-        {
-            // Light traffic (discovery, the tail of a small file) is not a
-            // slow transfer; only bulk traffic can be judged.
-            _slowSamples = 0;
-        }
-        else if (_supervisor.Fps < 300)
-        {
-            _slowSamples++;
-        }
-        else if (_supervisor.Fps >= 500)
+        // Light traffic (discovery, the tail of a small file) is not a slow
+        // transfer; only bulk traffic can be judged.
+        if (!_supervisor.Uploading || _supervisor.Fps < SlowRateFloor || _supervisor.Fps >= 300)
         {
             _slowSamples = 0;
-            _slowWarned = false;
+            return;
         }
-        if (_slowSamples >= 2 && !_slowWarned)
+        if (++_slowSamples >= 2 && !_slowTransfer)
         {
-            _slowWarned = true;
+            _slowTransfer = true;
             _supervisor.Log("low link rate: " + (int)_supervisor.Fps + " frames/s");
-            _icon.ShowBalloonTip(8000, _icon.Text,
-                "链路速率偏低（约 " + (int)_supervisor.Fps +
-                " 帧/s）。可从托盘菜单选“重置链路”后重试。", ToolTipIcon.Warning);
         }
+    }
+
+    /* Standby cuts the card's USB power: the radio exits, and restarts fail until
+     * the PC is awake again. None of that is worth a message or a long backoff. */
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend)
+        {
+            _supervisor.Log("the PC is going to sleep");
+            // Give the radio the chance to leave the chip in a clean state.
+            Supervisor.SignalRadioStop();
+            Ui(delegate
+            {
+                _suspended = true;
+                _suspendedAt = AwakeClock.Milliseconds;
+            });
+        }
+        else if (e.Mode == PowerModes.Resume)
+        {
+            Ui(delegate { OnWake("resume"); });
+        }
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionUnlock ||
+            e.Reason == SessionSwitchReason.SessionLogon ||
+            e.Reason == SessionSwitchReason.ConsoleConnect)
+        {
+            Ui(delegate { OnWake("the user is back"); });
+        }
+    }
+
+    private void CheckWake()
+    {
+        int gaps = AwakeClock.Gaps;
+        if (gaps != _seenGaps)
+        {
+            _seenGaps = gaps;
+            OnWake("this process was suspended");
+        }
+        else if (_suspended && AwakeClock.Milliseconds - _suspendedAt > 30000)
+        {
+            // Told to sleep, still running and never told otherwise.
+            OnWake("no sleep after all");
+        }
+    }
+
+    private void OnWake(string reason)
+    {
+        if (_exiting) return;
+        bool stopped = _suspended;
+        _suspended = false;
+        _failures = 0;
+        _receiverRestarts = 0;
+        _silentHits = 0;
+        _beaconNextTryUtc = DateTime.MinValue;
+        if (!stopped && _supervisor.Running && _supervisor.AllAlive) return;
+        if (_blocked) return;
+        _supervisor.Log("awake (" + reason + "); starting the chain");
+        if (ChangeInProgress)
+        {
+            _skipBackoff.Set();
+            return;
+        }
+        RequestStart(true);
+    }
+
+    private void CheckCard()
+    {
+        if (!_waitingForCard || ChangeInProgress) return;
+        if (Interlocked.CompareExchange(ref _cardPolling, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(delegate(object state)
+        {
+            bool present = RadioBinding.Service() != null;
+            Interlocked.Exchange(ref _cardPolling, 0);
+            if (!present) return;
+            Ui(delegate
+            {
+                if (!_waitingForCard || _exiting) return;
+                _supervisor.Log("the card is back");
+                _failures = 0;
+                RequestStart(true);
+            });
+        });
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint flags);
+    private const uint SystemRequired = 1;
+
+    // Restarts the idle timer, so a long transfer does not end in standby.
+    private static void KeepAwake()
+    {
+        SetThreadExecutionState(SystemRequired);
     }
 
     // Q57: a radio stuck inside a USB call still looks alive to the process
@@ -3126,7 +3400,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void CheckSilence()
     {
-        if (!_supervisor.Running || _gaveUp || ChangeInProgress) return;
+        if (!_supervisor.Running || ChangeInProgress) return;
         double silent = _supervisor.SilentSeconds("radio");
         if (silent < 0 || silent < 30) return;
         if ((DateTime.UtcNow - _lastSilenceUtc).TotalMinutes > 3) _silentHits = 0;
@@ -3139,20 +3413,16 @@ internal sealed class TrayApp : ApplicationContext
             _icon.ShowBalloonTip(10000, _icon.Text,
                 "网卡没有响应，已经自动重启过两次。请把网卡拔下来、重新插上。", ToolTipIcon.Error);
         }
-        else
-        {
-            _icon.ShowBalloonTip(5000, _icon.Text, "网卡卡住了，正在自动重启…", ToolTipIcon.Warning);
-        }
         RequestStart(true);
     }
 
     private void CheckChildren()
     {
-        if (!_supervisor.Running || _gaveUp || ChangeInProgress) return;
+        if (!_supervisor.Running || ChangeInProgress) return;
         if (_supervisor.AllAlive)
         {
-            _status.Text = "状态：运行中（" + _supervisor.BandText + "）";
-            WatchLinkRate();
+            _status.Text = RunningText();
+            WatchLink();
             return;
         }
         // A dead backend leaves a half-working system: restore it, loudly.
@@ -3160,23 +3430,27 @@ internal sealed class TrayApp : ApplicationContext
         _supervisor.Running = false;
         _supervisor.Log("backends exited: " + string.Join(",", dead.ToArray()));
         _status.Text = "状态：后端退出，正在恢复…";
-        if (!_reportedExit)
+        // Most exits are one program behind a radio that still works. Replacing
+        // just that takes under a second, so it is done without a message.
+        if (_supervisor.RadioAlive && SoftRestartAllowed())
         {
-            _reportedExit = true;
-            _icon.ShowBalloonTip(5000, _icon.Text,
-                "有后端进程退出，正在自动恢复。", ToolTipIcon.Warning);
-        }
-        if (dead.Count == 1 && dead[0] == "receiver" && ReceiverOnlyAllowed() && RestartReceiverOnly())
-        {
-            return;
+            if (dead.Count == 1 && dead[0] == "receiver")
+            {
+                if (RestartReceiverOnly()) return;
+            }
+            else
+            {
+                RequestLinkRefresh(string.Join(",", dead.ToArray()) + " exited", false);
+                return;
+            }
         }
         RequestStart(true);
     }
 
-    /* A receiver that keeps dying is not fixed by restarting only it: after
-     * three receiver-only restarts in 10 minutes fall back to the full restart,
-     * which counts against the give-up limit. */
-    private bool ReceiverOnlyAllowed()
+    /* A program that keeps dying is not fixed by restarting only it: after
+     * three such restarts in 10 minutes fall back to the full restart, which
+     * backs off. */
+    private bool SoftRestartAllowed()
     {
         if ((DateTime.UtcNow - _receiverWindowStart).TotalMinutes >= 10)
         {
@@ -3185,7 +3459,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         _receiverRestarts++;
         if (_receiverRestarts <= 3) return true;
-        _supervisor.Log("receiver died " + _receiverRestarts + " times in 10 min; full restart instead");
+        _supervisor.Log(_receiverRestarts + " partial restarts in 10 min; full restart instead");
         return false;
     }
 
@@ -3219,10 +3493,7 @@ internal sealed class TrayApp : ApplicationContext
                 if (_exiting) return;
                 if (restarted)
                 {
-                    _reportedExit = false;
-                    _status.Text = "状态：运行中（" + _supervisor.BandText + "）";
-                    _icon.ShowBalloonTip(3000, _icon.Text,
-                        "接收端已恢复，无需重新初始化网卡。", ToolTipIcon.Info);
+                    _status.Text = RunningText();
                 }
                 else
                 {
@@ -3390,7 +3661,8 @@ internal sealed class TrayApp : ApplicationContext
         _exiting = true;
         _watchdog.Stop();
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
-        if (_watcher != null) _watcher.EnableRaisingEvents = false;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         _icon.Visible = false;
         StopBeacon();
         var worker = new Thread(delegate()

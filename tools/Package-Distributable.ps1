@@ -34,6 +34,8 @@ $bridge = Join-Path $root 'build\radio_usb\Release\radio_pipe_bridge.exe'
 $netd = Join-Path $root 'build\awdl_netd\Release\awdl_netd.exe'
 $awdld = Join-Path $root 'build\awdl\awdld.exe'
 $libusb = Join-Path $root 'build\radio_usb\Release\libusb-1.0.dll'
+# Without vcpkg, Build-Radio.ps1 builds the DLL itself and leaves it there.
+if (-not (Test-Path $libusb)) { $libusb = Join-Path $root 'build\deps\libusb\bin\libusb-1.0.dll' }
 $python = Join-Path $root 'build\python-embed'
 $airdrop = Join-Path $root 'upstream\winawdl\airdrop'
 
