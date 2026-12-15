@@ -349,7 +349,7 @@ index 622a21f..6237ea2 100644
          mdns.Service(SERVICE_TYPE, service_id, f'{service_id}.local', address,
                       settings.port, f'flags={settings.flags}'),
 diff --git a/awdl/CMakeLists.txt b/awdl/CMakeLists.txt
-index 87868b0..2aad484 100644
+index 87868b0..0465bb0 100644
 --- a/awdl/CMakeLists.txt
 +++ b/awdl/CMakeLists.txt
 @@ -39,10 +39,16 @@ target_link_libraries(awdl PUBLIC owl_build radiotap)
@@ -380,6 +380,81 @@ index 87868b0..2aad484 100644
  # Static, so the daemon does not need the MinGW runtime DLLs beside it.
  # The wrap routes OWL's log calls through main.c, which can redact them.
  target_link_options(awdld PRIVATE -static -Wl,--wrap=log_log)
+@@ -81,3 +87,8 @@ add_executable(redact_test tests/redact_test.c win/redact.c)
+ target_include_directories(redact_test PRIVATE win)
+ target_compile_options(redact_test PRIVATE -Wall -Wextra -Werror)
+ target_link_options(redact_test PRIVATE -static)
++
++# DropBridge: Apple's election order and the heartbeat counter of a sync root.
++add_executable(election_test tests/election_test.c compat/ether.c)
++target_link_libraries(election_test PRIVATE awdl)
++target_link_options(election_test PRIVATE -static)
+diff --git a/awdl/tests/election_test.c b/awdl/tests/election_test.c
+new file mode 100644
+index 0000000..cebfeb0
+--- /dev/null
++++ b/awdl/tests/election_test.c
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "election.h"
++#include "peers.h"
++
++static int failures;
++#define CHECK(condition)                                                                            \
++	do {                                                                                        \
++		if (!(condition)) {                                                                 \
++			fprintf(stderr, "%d: %s\n", __LINE__, #condition);                          \
++			failures++;                                                                 \
++		}                                                                                   \
++	} while (0)
++
++static const struct ether_addr SELF = {{2, 0, 0, 0, 0, 1}}, PEER = {{2, 0, 0, 0, 0, 2}};
++
++int main(void) {
++	struct awdl_election_state own;
++	struct awdl_peer_state peers;
++	struct awdl_peer *peer;
++	putenv("AWDL_ELECTION_METRIC=1000");
++	putenv("AWDL_ELECTION_COUNTER=7");
++	awdl_election_state_init(&own, &SELF);
++	awdl_peer_state_init(&peers);
++	awdl_peer_add(peers.peers, &PEER, 0, NULL, NULL);
++	CHECK(awdl_peer_get(peers.peers, &PEER, &peer) == PEERS_OK);
++	peer->is_valid = 1;
++
++	/* An active iPhone with a counter far above ours: the metric decides. */
++	peer->election.master_metric = peer->election.self_metric = 541;
++	peer->election.master_counter = peer->election.self_counter = 518312;
++	awdl_election_run(&own, &peers);
++	CHECK(awdl_election_is_sync_master(&own, &SELF));
++	peer->election.master_metric = 1000; /* same metric: the counter decides */
++	awdl_election_run(&own, &peers);
++	CHECK(awdl_election_is_sync_master(&own, &PEER));
++
++	/* Following another root: our own counter rests. */
++	uint64_t now = 1000000;
++	CHECK(!awdl_election_tick(&own, now));
++	CHECK(!awdl_election_tick(&own, now += 10 * AWDL_ELECTION_COUNTER_PERIOD_US));
++	CHECK(own.self_counter == 7);
++
++	/* Root again: one step per period, announced as the tree's counter too. */
++	peer->election.master_metric = 541;
++	awdl_election_run(&own, &peers);
++	CHECK(!awdl_election_tick(&own, now + AWDL_ELECTION_COUNTER_PERIOD_US - 1));
++	CHECK(awdl_election_tick(&own, now += AWDL_ELECTION_COUNTER_PERIOD_US));
++	CHECK(!awdl_election_tick(&own, now + 1));
++	CHECK(own.self_counter == 8 && own.master_counter == 8);
++	awdl_election_run(&own, &peers);
++	CHECK(own.self_counter == 8 && own.master_counter == 8);
++
++	if (!failures)
++		puts("election_test: ok");
++	return failures != 0;
++}
 diff --git a/awdl/win/host_if_ipc.c b/awdl/win/host_if_ipc.c
 new file mode 100644
 index 0000000..745db8c
@@ -577,9 +652,69 @@ index 0000000..745db8c
 +    if (send_all(host->sock, packet, len) != 0) return -1;
 +    return 0;
 +}
-diff --git a/upstream/owl b/upstream/owl
---- a/upstream/owl
-+++ b/upstream/owl
-@@ -1 +1 @@
--Subproject commit da255a70f221784c836d943dd3f243bc798f223b
-+Subproject commit da255a70f221784c836d943dd3f243bc798f223b-dirty
+diff --git a/awdl/win/main.c b/awdl/win/main.c
+index d93c719..0e4b627 100644
+--- a/awdl/win/main.c
++++ b/awdl/win/main.c
+@@ -99,6 +99,37 @@ static void print_candidates(const struct daemon_state *state) {
+ 	awdl_peers_it_free(it);
+ }
+ 
++/* DropBridge: what the peers themselves believe. Our own view says nothing about
++ * it: OWL can call itself master while every Apple device follows another one,
++ * and then both sides listen in different slots. `changed` is set when any peer
++ * moved to another master since the last call. */
++static int count_followers(const struct daemon_state *state, int *changed) {
++	static uint64_t last_signature;
++	const struct ether_addr *self = &state->awdl_state.election.self_addr;
++	struct awdl_peer *peer;
++	uint64_t signature = 0;
++	int followers = 0;
++	awdl_peers_it_t it = awdl_peers_it_new(state->awdl_state.peers.peers);
++	while (awdl_peers_it_next(it, &peer) == PEERS_OK) {
++		const uint8_t *addr = (const uint8_t *) &peer->addr;
++		const uint8_t *sync = (const uint8_t *) &peer->election.sync_addr;
++		uint64_t hash = 14695981039346656037ull;
++		if (!peer->is_valid)
++			continue;
++		for (int i = 0; i < 6; i++)
++			hash = (hash ^ addr[i]) * 1099511628211ull;
++		for (int i = 0; i < 6; i++)
++			hash = (hash ^ sync[i]) * 1099511628211ull;
++		signature += hash; /* order of the table does not matter */
++		if (!memcmp(&peer->election.master_addr, self, sizeof(*self)))
++			followers++;
++	}
++	awdl_peers_it_free(it);
++	*changed = signature != last_signature;
++	last_signature = signature;
++	return followers;
++}
++
+ static void print_status(struct ev_loop *loop, ev_timer *timer, int revents) {
+ 	(void) loop;
+ 	(void) revents;
+@@ -110,15 +141,21 @@ static void print_status(struct ev_loop *loop, ev_timer *timer, int revents) {
+ 		log_info("sync master is now %s, chosen among:", ether_ntoa(&followed));
+ 		print_candidates(state);
+ 	}
++	int changed = 0;
++	int followers = count_followers(state, &changed);
++	if (changed) {
++		log_info("peers changed master, now:");
++		print_candidates(state);
++	}
+ 	char tree[256] = "";
+ 	char joined[48] = "";
+ 	awdl_election_tree_print(&state->awdl_state.election, tree, sizeof(tree));
+ 	if (winawdl_segments_joined())
+ 		snprintf(joined, sizeof(joined), " (%llu joined)", winawdl_segments_joined());
+ 	log_info("peers %d | rx action %llu, data %llu%s | tx action %llu, data %llu | "
+-		 "sync tree %s",
++		 "followers %d | sync tree %s",
+ 		 awdl_peers_length(state->awdl_state.peers.peers), stats->rx_action, stats->rx_data,
+-		 joined, stats->tx_action, stats->tx_data, tree);
++		 joined, stats->tx_action, stats->tx_data, followers, tree);
+ }
+ 
+ int main(int argc, char *argv[]) {

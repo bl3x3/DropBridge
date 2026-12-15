@@ -1,5 +1,17 @@
+diff --git a/daemon/core.c b/daemon/core.c
+index 8b17ede..a942f19 100644
+--- a/daemon/core.c
++++ b/daemon/core.c
+@@ -163,6 +163,7 @@ wire_error:
+ }
+ 
+ void awdl_send_action(struct daemon_state *state, enum awdl_action_type type) {
++	awdl_election_tick(&state->awdl_state.election, clock_time_us());
+ 	uint8_t buf[65535];
+ 	int len;
+ 
 diff --git a/src/election.c b/src/election.c
-index fda2e9d..c6fe0a0 100644
+index fda2e9d..aa9b9e9 100644
 --- a/src/election.c
 +++ b/src/election.c
 @@ -19,6 +19,7 @@
@@ -10,19 +22,15 @@ index fda2e9d..c6fe0a0 100644
  
  #include "election.h"
  #include "peers.h"
-@@ -37,8 +38,19 @@ int awdl_election_is_sync_master(const struct awdl_election_state *state, const
+@@ -37,8 +38,15 @@ int awdl_election_is_sync_master(const struct awdl_election_state *state, const
  }
  
  static void awdl_election_reset_metric(struct awdl_election_state *state) {
 -	state->self_counter = AWDL_ELECTION_COUNTER_INIT;
 -	state->self_metric = AWDL_ELECTION_METRIC_INIT;
-+	/* AirBridge32: the election compares master_counter first and only then
-+	 * master_metric, and rejects a peer only when its value is LOWER. OWL never
-+	 * increments self_counter, while an iPhone's counter grows by 1 every 3.14 s
-+	 * of mastership (seen at 1514), so a static 0 loses the election after a
-+	 * few minutes no matter how good the metric is. Both knobs are env-driven
-+	 * and default to OWL's constants; the supervisor sets them so a dedicated
-+	 * receiver keeps mastership and its all-149 MHz sequence. */
++	/* DropBridge: both values are env-driven and default to OWL's constants. An
++	 * active iPhone or Mac runs with metric 510-541 (65-115 when idle) and Apple
++	 * compares the metric first, so the supervisor sets one above that range. */
 +	const char *metric = getenv("AWDL_ELECTION_METRIC");
 +	const char *counter = getenv("AWDL_ELECTION_COUNTER");
 +	state->self_counter = counter ? (uint32_t) strtoul(counter, NULL, 10)
@@ -32,6 +40,84 @@ index fda2e9d..c6fe0a0 100644
  }
  
  static void awdl_election_reset_self(struct awdl_election_state *state) {
+@@ -53,14 +61,19 @@ void awdl_election_state_init(struct awdl_election_state *state, const struct et
+ 	state->master_addr = *self;
+ 	state->sync_addr = *self;
+ 	state->self_addr = *self;
++	state->counter_raised = 0;
+ 	awdl_election_reset_metric(state);
+ 	awdl_election_reset_self(state);
+ }
+ 
+ static int awdl_election_compare_master(const struct awdl_election_state *a, const struct awdl_election_state *b) {
+-	int result = compare(a->master_counter, b->master_counter);
++	/* DropBridge: metric first, as Apple does it. OWL compared the counter first,
++	 * so it could believe itself master while every Apple device around it
++	 * followed another root, with both sides listening in different slots. In
++	 * 255 logged cases where the two orders disagree, Apple went by the metric. */
++	int result = compare(a->master_metric, b->master_metric);
+ 	if (!result)
+-		result = compare(a->master_metric, b->master_metric);
++		result = compare(a->master_counter, b->master_counter);
+ 	return result;
+ }
+ 
+@@ -119,6 +132,20 @@ void awdl_election_run(struct awdl_election_state *state, const struct awdl_peer
+ 	}
+ }
+ 
++int awdl_election_tick(struct awdl_election_state *state, uint64_t now) {
++	if (!state->counter_raised || compare_ether_addr(&state->master_addr, &state->self_addr)) {
++		/* not started yet, or following another root: our own counter rests */
++		state->counter_raised = now;
++		return 0;
++	}
++	if (now - state->counter_raised < AWDL_ELECTION_COUNTER_PERIOD_US)
++		return 0;
++	state->counter_raised = now;
++	state->self_counter++;
++	state->master_counter = state->self_counter;
++	return 1;
++}
++
+ int awdl_election_tree_print(const struct awdl_election_state *state, char *str, int len) {
+ 	char *cur = str, *const end = str + len;
+ 	cur += snprintf(cur, cur < end ? end - cur: 0, "%s", ether_ntoa(&state->self_addr));
+diff --git a/src/election.h b/src/election.h
+index 31a8b71..fd3c8ab 100644
+--- a/src/election.h
++++ b/src/election.h
+@@ -25,6 +25,11 @@
+ #define AWDL_ELECTION_TREE_MAX_HEIGHT 10 /* arbitrary limit */
+ #define AWDL_ELECTION_METRIC_INIT 60
+ #define AWDL_ELECTION_COUNTER_INIT 0
++/* DropBridge: Apple devices read a root's counter as a heartbeat. macOS 27 raises
++ * its own every 3.146 s (three channel sequences) and logs "STALE RLFC <n> seen
++ * on same tree, ignoring" about a root whose counter stands still; after ~10 s
++ * it drops that root and ignores it from then on. */
++#define AWDL_ELECTION_COUNTER_PERIOD_US 3145728
+ 
+ struct awdl_peer_state;
+ 
+@@ -37,6 +42,7 @@ struct awdl_election_state {
+ 	uint32_t self_metric;
+ 	uint32_t master_counter;
+ 	uint32_t self_counter;
++	uint64_t counter_raised; /* when self_counter last went up, usec */
+ };
+ 
+ int awdl_election_is_sync_master(const struct awdl_election_state *state, const struct ether_addr *addr);
+@@ -45,6 +51,10 @@ void awdl_election_state_init(struct awdl_election_state *state, const struct et
+ 
+ void awdl_election_run(struct awdl_election_state *state, const struct awdl_peer_state *peers);
+ 
++/* Raise our counter while we are the root of the sync tree. Call it often, at
++ * least once per AWDL_ELECTION_COUNTER_PERIOD_US; returns 1 when it went up. */
++int awdl_election_tick(struct awdl_election_state *state, uint64_t now);
++
+ int awdl_election_tree_print(const struct awdl_election_state *state, char *str, int len);
+ 
+ /* Util functions */
 diff --git a/src/rx.c b/src/rx.c
 index 9c0d68e..f166c21 100644
 --- a/src/rx.c
@@ -109,3 +195,28 @@ index 6427612..92178a7 100644
  
  	awdl_election_state_init(&state->election, self);
  
+diff --git a/src/tx.c b/src/tx.c
+index b98db03..0c25d28 100644
+--- a/src/tx.c
++++ b/src/tx.c
+@@ -205,7 +205,7 @@ int awdl_init_election_params_v2_tlv(uint8_t *buf, const struct awdl_state *stat
+ 	return sizeof(struct awdl_election_params_v2_tlv);
+ }
+ 
+-int awdl_init_service_params_tlv(uint8_t *buf, const struct awdl_state *state __attribute__((unused))) {
++int awdl_init_service_params_tlv(uint8_t *buf, const struct awdl_state *state) {
+ 	struct awdl_service_params_tlv *tlv = (struct awdl_service_params_tlv *) buf;
+ 
+ 	tlv->type = AWDL_SERVICE_PARAMETERS_TLV;
+@@ -217,7 +217,10 @@ int awdl_init_service_params_tlv(uint8_t *buf, const struct awdl_state *state __
+ 	tlv->unknown[0] = 0;
+ 	tlv->unknown[1] = 0;
+ 	tlv->unknown[2] = 0;
+-	tlv->sui = htole16(0);
++	/* DropBridge: the address is new on every start, so a restarted daemon also
++	 * announces a new SUI and peers drop the records that name the old address. */
++	const uint8_t *self = (const uint8_t *) &state->election.self_addr;
++	tlv->sui = htole16((uint16_t) (self[4] << 8 | self[5]));
+ 	tlv->bitmask = htole32(0);
+ 
+ 	return sizeof(struct awdl_service_params_tlv);
