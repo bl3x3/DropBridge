@@ -300,6 +300,9 @@ internal sealed class SendWindow : Form
         _log = log;
         Text = "DropBridge 发送文件";
         Font = SystemFonts.MessageBoxFont;
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
         if (icon != null) Icon = icon;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -310,19 +313,15 @@ internal sealed class SendWindow : Form
         _filesLabel = new Label { Location = new Point(12, 10), AutoSize = true };
         _files = new ListBox
         {
-            Location = new Point(12, 32), Size = new Size(366, 96), IntegralHeight = false,
-            SelectionMode = SelectionMode.MultiExtended, HorizontalScrollbar = true,
+            IntegralHeight = false, SelectionMode = SelectionMode.MultiExtended, HorizontalScrollbar = true,
         };
         _add = new Button { Text = "添加…", Location = new Point(388, 32), Size = new Size(80, 28) };
         _remove = new Button { Text = "移除", Location = new Point(388, 66), Size = new Size(80, 28) };
         var devicesLabel = new Label { Text = "发给谁", Location = new Point(12, 140), AutoSize = true };
-        _devices = new ListBox
-        {
-            Location = new Point(12, 162), Size = new Size(456, 128), IntegralHeight = false,
-        };
+        _devices = new ListBox { IntegralHeight = false };
         _howTo = new Label
         {
-            Text = SendText.HowTo, Location = new Point(20, 170), Size = new Size(440, 112),
+            Text = SendText.HowTo, Dock = DockStyle.Fill, Padding = new Padding(8), BorderStyle = BorderStyle.FixedSingle,
             BackColor = SystemColors.Window, ForeColor = SystemColors.GrayText,
         };
         _status = new Label { Location = new Point(12, 300), Size = new Size(456, 42) };
@@ -349,12 +348,15 @@ internal sealed class SendWindow : Form
         {
             AddFiles(e.Data.GetData(DataFormats.FileDrop) as string[]);
         };
-        // The label lies over the empty list; a click on it is a click on nothing.
+        // The help text takes the place of the device list while that is empty.
         Controls.AddRange(new Control[]
         {
-            _filesLabel, _files, _add, _remove, devicesLabel, _howTo, _devices, _status, _progress, _send, _cancel,
+            _filesLabel, InPanel(new Rectangle(12, 32, 366, 96), _files), _add, _remove, devicesLabel,
+            InPanel(new Rectangle(12, 162, 456, 128), _howTo, _devices), _status, _progress, _send, _cancel,
         });
         AcceptButton = _send;
+        ResumeLayout(false);
+        PerformLayout();
 
         _tick = new System.Windows.Forms.Timer { Interval = 1000 };
         _tick.Tick += delegate { ShowState(); };
@@ -370,6 +372,16 @@ internal sealed class SendWindow : Form
             _tick.Start();
         };
         ShowState();
+    }
+
+    /* A list box scales its own height once more on a high-DPI screen and then
+     * covers what is below it; inside a panel it can only fill it. */
+    private static Panel InPanel(Rectangle bounds, params Control[] controls)
+    {
+        var panel = new Panel { Bounds = bounds };
+        foreach (Control control in controls) control.Dock = DockStyle.Fill;
+        panel.Controls.AddRange(controls);
+        return panel;
     }
 
     protected override bool ProcessCmdKey(ref Message message, Keys keys)

@@ -80,7 +80,9 @@ Get-PnpDevice -PresentOnly | Where-Object InstanceId -like '*VID_0BDA&PID_C820*'
 
 6. 再次运行 `tools/Check-Binding.ps1`，确认回到 `RtlWlanu`。
 
-回滚不需要删除驱动包，也不需要改注册表。
+回滚不需要改注册表。
+
+> **2026-11-29 补充：** 以上步骤写于 Zadig 手动绑定时期。现在程序首次运行会用 `pnputil /add-driver /install` 把 `airbridge-winusb.inf` 放进驱动库，只卸载设备、保留驱动包的话，重新扫描时 Windows 可能又绑回 WinUSB（#11）。打包版用户请按 README「恢复网卡原来的驱动」操作：先 `pnputil /delete-driver <oemNN.inf> /uninstall /force` 删掉驱动包，再 `pnputil /scan-devices`。
 
 ## 6. 可能失败的情况
 

@@ -17,10 +17,12 @@ $outDir = Join-Path $root 'build\supervisor\Release'
 $out = Join-Path $outDir 'DropBridge.exe'
 $icon = Join-Path $root 'assets\dropbridge.ico'
 $trayDark = Join-Path $root 'assets\dropbridge-tray-white.ico'
+$manifest = Join-Path $root 'src\supervisor\DropBridge.manifest'
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if (-not (Test-Path $csc)) { throw "in-box C# compiler missing: $csc" }
 foreach ($file in $source) { if (-not (Test-Path $file)) { throw "missing $file" } }
+if (-not (Test-Path $manifest)) { throw "missing $manifest" }
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
 # The icon is optional so a checkout without assets\ still builds; the tray
@@ -37,17 +39,22 @@ if (Test-Path $trayDark) { $resourceArgument += "/resource:$trayDark,tray-dark.i
 
 # Q64: WIC through WPF is used to decode HEIC/HEIF stills (GDI+ cannot), so the
 # build references the in-box WPF assemblies.
-$wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
-$framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
+$referenceFramework = Join-Path ${env:ProgramFiles(x86)} 'Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8'
+$wpf = $referenceFramework
+$framework = $referenceFramework
 # Program.cs always uses System.Windows.Media.Imaging, so these are required:
 # fail here with a clear message instead of a CS0234 from csc.
 if (-not (Test-Path (Join-Path $wpf 'PresentationCore.dll'))) {
-    throw "WPF assemblies not found in $wpf (needed for HEIC still copies)"
+    $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
+    $framework = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
 }
-$wpfArgument = @("/r:`"$wpf\PresentationCore.dll`"", "/r:`"$wpf\WindowsBase.dll`"",
-                 "/r:`"$framework\System.Xaml.dll`"")
+if (-not (Test-Path (Join-Path $wpf 'PresentationCore.dll'))) {
+    throw "WPF reference assemblies not found in $wpf (needed for HEIC still copies)"
+}
+$wpfArgument = @("/r:$wpf\PresentationCore.dll", "/r:$wpf\WindowsBase.dll",
+                 "/r:$framework\System.Xaml.dll")
 
-& $csc /nologo /target:winexe /optimize+ "/out:$out" @iconArgument @resourceArgument @wpfArgument `
+& $csc /nologo /target:winexe /optimize+ "/out:$out" "/win32manifest:$manifest" @iconArgument @resourceArgument @wpfArgument `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.Web.Extensions.dll $source
 if ($LASTEXITCODE -ne 0) { throw "csc failed with $LASTEXITCODE" }
 
@@ -59,6 +66,20 @@ $legacy = Join-Path $outDir 'AirBridge32.exe'
 Copy-Item $out $legacy -Force
 
 if ($Test) {
+    $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter mt.exe -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $mt) { throw 'Windows SDK mt.exe not found for DPI manifest verification' }
+    $extractedManifest = Join-Path $outDir 'DropBridge.extracted.manifest'
+    & $mt "-inputresource:$out;#1" "-out:$extractedManifest"
+    if ($LASTEXITCODE -ne 0) { throw "manifest extraction failed: $LASTEXITCODE" }
+    $manifestText = Get-Content -LiteralPath $extractedManifest -Raw
+    if ($manifestText -notmatch 'PerMonitorV2' -or $manifestText -notmatch 'true/pm') {
+        throw 'DPI manifest verification failed'
+    }
+    Write-Host 'PASS DPI manifest: PerMonitorV2 with legacy true/pm fallback'
+
     $testExe = Join-Path $outDir 'channel_sequence_test.exe'
     & $csc /nologo /target:exe /main:ChannelSequenceTest "/out:$testExe" @wpfArgument `
         /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.Web.Extensions.dll $source `

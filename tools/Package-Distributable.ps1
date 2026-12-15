@@ -160,6 +160,10 @@ if (Test-Path (Join-Path $driverSource 'airbridge-winusb.cat')) {
         throw 'packaging\driver\airbridge-winusb.inf does not match airbridge-winusb.cat (re-run tools\Build-DriverPackage.ps1 or re-checkout the INF)'
     }
     [IO.File]::WriteAllBytes((Join-Path $stage 'setup\driver\airbridge-winusb.inf'), $matched)
+    # v0.1.0-internal.1 shipped a CRLF INF whose hash the signed catalog does
+    # not contain, so every first-run pnputil install failed on the user's
+    # machine. Verify the staged bytes against the catalog before shipping.
+    & (Join-Path $PSScriptRoot 'Assert-DriverPackage.ps1') -DriverDir (Join-Path $stage 'setup\driver')
 }
 
 $commit = (& git rev-parse --short HEAD 2>$null)

@@ -35,6 +35,13 @@ DropBridge 是一个常驻托盘的程序。它通过 WinUSB 直接驱动一张�
 | 权限 | 首次运行需要一次管理员权限，用于安装 WinUSB 驱动 |
 | 蓝牙 | 建议有。用于发 beacon 帮 iPhone 发现电脑，没有也能收但更慢 |
 
+### 安装前须知
+
+- **这张网卡会被 DropBridge 独占。** 首次运行会把 RTL8821CU 的 Wi-Fi 接口（MI_02）换成 WinUSB，之后它**不能再用来上网**。如果你平时就靠这张 USB 网卡联网，请先准备好别的联网方式（电脑内置 Wi-Fi、网线或另一张网卡）。
+- **只会动 `0bda:c820` 这一个 ID。** 驱动包只匹配 `USB\VID_0BDA&PID_C820&MI_02`，不会改其他网卡；但同型号的卡插在电脑上都会被绑定。
+- **网卡自带的蓝牙可能挤掉电脑内置蓝牙。** Windows 同一时间只允许一个蓝牙收发器工作，插卡后内置蓝牙可能离线（AirPods、蓝牙鼠标断开）。临时办法：设备管理器 → 蓝牙 → 右键 **Realtek Bluetooth Adapter** → 禁用设备（[#12](https://github.com/ndpyzwy-0w0/DropBridge/pull/12) 会让托盘自动处理）。
+- **随时可以恢复。** 恢复原厂驱动的步骤见下方「[恢复网卡原来的驱动](#恢复网卡原来的驱动)」。
+
 ### 安装
 
 1. 把 `DropBridge-portable.zip` 解压到可写目录（如 `D:\DropBridge`，不要放 Program Files）。
@@ -78,12 +85,32 @@ DropBridge\
 └─ data\            settings.ini、keys\（升级时保留）、received\、logs\<会话>\
 ```
 
-写入系统的只有：HKCU 开机自启项、通知用的开始菜单快捷方式和 `dropbridge://` 协议、WinUSB 驱动包及其自签证书。
+写入系统的只有：HKCU 开机自启项、勾选后才有的「发送到」快捷方式、通知用的开始菜单快捷方式和 `dropbridge://` 协议、WinUSB 驱动包及其自签证书。
 
 ### 升级和卸载
 
 - **升级**：覆盖 `DropBridge.exe` 和 `backend\`，保留 `data\`。
-- **卸载**：托盘里取消「开机自启」、点「清理通知注册信息」、退出，删除文件夹。恢复原驱动见 [docs/BINDING_RUNBOOK.md](docs/BINDING_RUNBOOK.md)。
+- **卸载**：托盘里取消「开机自启」、点「清理通知注册信息」、退出，删除文件夹。要让网卡重新能上网，按下面「恢复网卡原来的驱动」操作。
+
+### 恢复网卡原来的驱动
+
+让 RTL8821CU 重新作为普通 Wi-Fi 网卡使用。先退出 DropBridge，然后用**管理员 PowerShell** 执行：
+
+```powershell
+# 1. 从驱动库删除 DropBridge 的 WinUSB 驱动包（同时解除设备绑定）
+Get-WindowsDriver -Online |
+    Where-Object { $_.OriginalFileName -like '*\airbridge-winusb.inf' } |
+    ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }
+
+# 2. 重新扫描硬件，Windows 会装回 Realtek 驱动（netrtwlanu.inf）
+pnputil /scan-devices
+```
+
+没有恢复时拔插一次网卡或重启电脑。如果系统里从来没有装过 Realtek 驱动，需要接网线或用其他网卡连上 Windows 更新，或者去 Realtek / 网卡厂商官网下载驱动。
+
+不想用命令行的话：`pnputil /enum-drivers` 找到「原始名称」为 `airbridge-winusb.inf` 的那一项，记下它的 `oemNN.inf`，然后执行 `pnputil /delete-driver oemNN.inf /uninstall /force`。
+
+可选：删除自签证书。`certlm.msc` → 「受信任的根证书颁发机构」和「受信任的发布者」→ 证书 → 删除 `DropBridge WinUSB Driver`。
 
 ### 常见问题
 
@@ -124,7 +151,7 @@ DropBridge\
 
 ```text
 iPhone ──AWDL──▶ RTL8821CU（MI_02 = WinUSB）
-  └▶ airbridge_radio.exe    devourer 用户态驱动（libusb），TCP 49876
+  └▶ airbridge_radio.exe    devourer 用户态驱动（libusb），TCP 47900
   └▶ radio_pipe_bridge.exe  命名管道 ↔ TCP
   └▶ awdld.exe              OWL 的 AWDL 控制面（打补丁，走 IPC 后端）
   └▶ awdl_netd.exe          lwIP 用户态网络栈、mDNS 与 TCP 8771 代理
@@ -195,23 +222,23 @@ dist\DropBridge\DropBridge.exe --check     # 应 exit 0
 
 ## 状态与限制
 
-源码实现、本机编译、本机硬件、真实文件传输四层分开记录。2026-12-15 的改动（Q71–Q74）已编译，与 Mac 上的测试程序做了多轮实测，用户用 iPhone 确认收发正常；**待机唤醒、拔插网卡还没有复测**。
+源码实现、本机编译、本机硬件、真实文件传输四层分开记录。2026-12-15 的改动（Q74–Q77）已编译，与 Mac 上的测试程序做了多轮实测，用户用 iPhone 确认收发正常；**待机唤醒、拔插网卡还没有复测**。
 
 | 实测（真实文件字节 / 墙钟时间） | 结果 | 出处 |
 | --- | --- | --- |
-| Mac → 电脑，30 MB × 6 | 8.8–10.0 MB/s | Q72 |
-| 电脑 → Mac，20 MB × 20 | 4.9–7.5 MB/s | Q73 |
-| 双向各 20 次、其间刷新连接 6 次 | 40/40 成功 | Q72 / Q73 |
-| 电脑 → iPhone，4,197,888 B × 2 | 0.9 s / 1.5 s（4.7 / 2.8 MB/s） | Q74 |
-| iPhone → 电脑，907,264 B 照片 | 约 0.1 s | Q72 |
+| Mac → 电脑，30 MB × 6 | 8.8–10.0 MB/s | Q75 |
+| 电脑 → Mac，20 MB × 20 | 4.9–7.5 MB/s | Q76 |
+| 双向各 20 次、其间刷新连接 6 次 | 40/40 成功 | Q75 / Q76 |
+| 电脑 → iPhone，4,197,888 B × 2 | 0.9 s / 1.5 s（4.7 / 2.8 MB/s） | Q77 |
+| iPhone → 电脑，907,264 B 照片 | 约 0.1 s | Q75 |
 | iPhone → 电脑，1,207,111 B 图片（旧版） | 1.23 s（0.98 MB/s） | Q45 |
 | iPhone → 电脑，29,456,959 B 视频（旧版） | 26.84 s（1.10 MB/s） | Q46 / Q54 |
 | 两台 iPhone 同时在线（旧版） | 0.08–0.12 MB/s | Q51 |
 
 **未解决**
 
-- iPhone 上只测过几 MB 的小文件，大文件速度未测（Q72 / Q74）
-- 首次传输后发现丢失：找到并修复了可能的根因，Mac 上连续多次传输正常，iPhone 传完后再次发送正常，长时间使用待观察；多机降速未处理（Q51 / Q71）
+- iPhone 上只测过几 MB 的小文件，大文件速度未测（Q75 / Q77）
+- 首次传输后发现丢失：找到并修复了可能的根因，Mac 上连续多次传输正常，iPhone 传完后再次发送正常，长时间使用待观察；多机降速未处理（Q51 / Q74）
 - 24 小时常驻测试未完成（Q7）
 - `/Discover` 分块解析过严（Q43）
 - 驱动「未绑定 → 已绑定」未真机验证（Q53）

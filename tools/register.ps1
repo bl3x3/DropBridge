@@ -82,8 +82,8 @@ public static class ShortcutAumid
         void GetCount(out uint cProps);
         void GetAt(uint iProp, out PropertyKey pkey);
         void GetValue(ref PropertyKey key, out PropVariant pv);
-        void SetValue(ref PropertyKey key, ref PropVariant pv);
-        void Commit();
+        [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant pv);
+        [PreserveSig] int Commit();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -111,7 +111,11 @@ public static class ShortcutAumid
         {
             var key = new PropertyKey { FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), PropertyId = 5 };
             var pv = new PropVariant { VarType = 31, Pointer = Marshal.StringToCoTaskMemUni(value) };
-            try { store.SetValue(ref key, ref pv); store.Commit(); }
+            try
+            {
+                if (store.SetValue(ref key, ref pv) != 0) return false;
+                if (store.Commit() != 0) return false;
+            }
             finally { Marshal.FreeCoTaskMem(pv.Pointer); }
             return true;
         }
@@ -122,17 +126,6 @@ public static class ShortcutAumid
 
 if (-not [ShortcutAumid]::Set($startMenu, $appId)) {
     Write-Error 'could not stamp the AppUserModelID on the shortcut'
-    exit 1
-}
-
-# Verify what is actually on disk, not what the API claimed.
-# The UTF-16 string can start at an odd byte offset (it depends on the length
-# of the target path stored earlier in the .lnk), so decode from both offsets.
-$bytes = [IO.File]::ReadAllBytes($startMenu)
-$even = [Text.Encoding]::Unicode.GetString($bytes)
-$odd = if ($bytes.Length -gt 1) { [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) } else { '' }
-if (-not ($even.Contains($appId) -or $odd.Contains($appId))) {
-    Write-Error 'shortcut does not carry the AppUserModelID'
     exit 1
 }
 

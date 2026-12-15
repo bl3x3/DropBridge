@@ -21,6 +21,9 @@
 
 | ID | 事项 | 依赖 | 完成判据 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| Q71 | 本机部署当前 HEAD | Q68–Q70 | MI_02 绑定 WinUSB；当前源码完整构建、离线测试、打包自检；真机启动与文件传输另记 | 🔜 2026-11-17：MI_02 已绑定 WinUSB，MI_00 蓝牙正常，Realtek 驱动已本地备份；Hyper-V 排除 TCP 49781–49880，内部端口迁移到 47900/47901，不修改系统网络配置。radio 2/2、托盘 3/3、netd 7/7、发布包 `--check` 通过；真机 180 s 启动中固件/四端口/六进程/AWDL 主控/beacon/receiver 均就绪，tx=3524、failed=0，自动退出无残留且 USB/蓝牙仍正常。未出现 Apple peer，发现与真实文件传输待测；另见通知快捷方式注册失败 | `evidence/deploy-2026-11-17.md`、`dist/DropBridge/data/logs/20261117-143450/`（本地） |
+| Q72 | 修复通知快捷方式 AUMID 注册误报 | Q62 | 注册脚本连续运行两次均成功；应用身份、协议与快捷方式正确 | ✅ 2026-11-17：删除对 `.lnk` 原始字节的 UTF-16 搜索，改为检查 `IPropertyStore.SetValue` / `Commit` HRESULT；当前便携路径连续注册两次 exit 0，注册表与快捷方式存在。Toast 横幅显示仍属独立端到端范围 | `evidence/issue-draft-shortcut-aumid-2026-11-17.md` |
+| Q73 | 默认高分屏支持 | Q59/Q61 | EXE 声明 PerMonitorV2；可见窗体按 DPI 缩放；高缩放启动与退出不回归 | ✅ 2026-11-17：新增 supervisor manifest，默认 `PerMonitorV2`、旧系统 `true/pm` 回退；设备名称对话框设 `AutoScaleMode.Dpi`；构建测试用 SDK `mt.exe` 从 EXE 提取并验证 manifest。175% 缩放本机启动后六进程/四端口齐全，90 s 自动退出无残留、radio exit 0 | `evidence/hidpi-permonitorv2-2026-11-17.md` |
 | Q1 | receiver 离线吞吐台 | 无 | 20 MB 三次，给出 Python/TLS/zlib 侧 MB/s 上限与结论 | ✅ 2026-10-27：compressed 228 MB/s、stored 278 MB/s，非瓶颈 | `evidence/bench-receiver.md` |
 | Q2 | 身份证书去掉外部 openssl | 无 | 无 Git/OpenSSL 的 PATH 下能生成证书并 `/Discover` 200 | ✅ 2026-10-27：cryptography 进程内生成，openssl 仅回退 | `evidence/identity-no-openssl.log` |
 | Q3 | 无壳手动链路脚本 | 写脚本无依赖；**跑需授权** | 一键起停、日志分离、退出无残留 | 🔜 脚本与无壳包完成（dry-run、端口冲突、打包后路径均验证）；`-Run` 待授权 | `tools/Start-Chain.ps1`、`tools/Package-Headless.ps1` |
@@ -109,10 +112,12 @@ Q51 候选修正（2026-10-30）：确认 1T1R 网卡却被两处启动入口以
 
 | 编号 | 事项 | 状态 | 证据 |
 | --- | --- | --- | --- |
-| Q71 | 传完久等、频繁提示「主控被接管」 | 🔜 本机、Mac、iPhone 实测通过，**待机唤醒、拔插网卡待测**。根因：awdld 从不增加选举计数，Apple 设备约 10 秒后不再跟随本机。修正选举（metric 1000，计数按周期递增）；传完只换链路、不重启网卡（约 45 s → 0.3–0.4 s）；主控、速率类提示改为只写日志；单个后端退出只替换它自己。低速恢复路径用限速上传实测：传完自动重启网卡并改用 20 MHz | `00190c2`、`evidence/` 内 2026-12-15 各日志 |
-| Q72 | 接收提速 | ✅ Mac → 电脑 1.9–2.6 → 8.8–10.0 MB/s（30 MB × 6）：接收块确认与重排、40 MHz。iPhone → 电脑 0.9 MB 照片约 0.1 s，大文件待测（历史上 40 MHz 对 iPhone 不如 20 MHz，但那时有主控与子信道两个错误）；80 MHz 收不到数据，不用 | `e190e77`、`evidence/speed-2026-12-15.log` |
-| Q73 | 发送提速 | ✅ 电脑 → Mac 0.9 → 4.9–7.5 MB/s：按逐帧回报选速率、聚合发送、数据只走主信道并在切信道前停发、netd 缓冲与重传计时、关闭 Nagle | `e190e77`、`evidence/speed-2026-12-15.log` |
-| Q74 | 托盘「发送文件」窗口 | ✅ 与 Mac 上的测试接收端实测通过（20 MB、100 MB、取消、重发、收发同时）；iPhone 自带隔空投送接受证书并收下 4.2 MB × 2，用户确认正常。推翻 Q48「无法实现」的结论，见 SEND_PATH | `src/sender/`、`src/supervisor/SendWindow.cs`、`evidence/send-window-2026-12-15.log`、`evidence/iphone-2026-12-15.log` |
+| Q74 | 传完久等、频繁提示「主控被接管」 | 🔜 本机、Mac、iPhone 实测通过，**待机唤醒、拔插网卡待测**。根因：awdld 从不增加选举计数，Apple 设备约 10 秒后不再跟随本机。修正选举（metric 1000，计数按周期递增）；传完只换链路、不重启网卡（约 45 s → 0.3–0.4 s）；主控、速率类提示改为只写日志；单个后端退出只替换它自己。低速恢复路径用限速上传实测：传完自动重启网卡并改用 20 MHz | `00190c2`、`evidence/` 内 2026-12-15 各日志 |
+| Q75 | 接收提速 | ✅ Mac → 电脑 1.9–2.6 → 8.8–10.0 MB/s（30 MB × 6）：接收块确认与重排、40 MHz。iPhone → 电脑 0.9 MB 照片约 0.1 s，大文件待测（历史上 40 MHz 对 iPhone 不如 20 MHz，但那时有主控与子信道两个错误）；80 MHz 收不到数据，不用 | `e190e77`、`evidence/speed-2026-12-15.log` |
+| Q76 | 发送提速 | ✅ 电脑 → Mac 0.9 → 4.9–7.5 MB/s：按逐帧回报选速率、聚合发送、数据只走主信道并在切信道前停发、netd 缓冲与重传计时、关闭 Nagle | `e190e77`、`evidence/speed-2026-12-15.log` |
+| Q77 | 托盘「发送文件」窗口 | ✅ 与 Mac 上的测试接收端实测通过（20 MB、100 MB、取消、重发、收发同时）；iPhone 自带隔空投送接受证书并收下 4.2 MB × 2，用户确认正常。推翻 Q48「无法实现」的结论，见 SEND_PATH | `src/sender/`、`src/supervisor/SendWindow.cs`、`evidence/send-window-2026-12-15.log`、`evidence/iphone-2026-12-15.log` |
+
+Q74–Q77 的实测都在合并原仓库 `main`（端口改为 47900/47901、PerMonitorV2）之前完成。合并后重新编译，离线测试通过（netd 只跑了 3/7，其余 4 项的端口当时被正在运行的 DropBridge 占用），发送窗口按 150% 缩放修正了排版；**合并后的版本还没有接网卡实测**。
 
 ## 3. 每项的具体做法
 

@@ -30,7 +30,7 @@ using Microsoft.Win32;
 // Q55: every backend lives in a Windows job object with KILL_ON_JOB_CLOSE, so
 // when this process dies - including Stop-Process/TerminateProcess, which run no
 // cleanup at all - the OS tears the whole chain down with it. That is what used
-// to leave airbridge_radio/awdl_netd/python holding 49876/49877/8771 and made
+// to leave airbridge_radio/awdl_netd/python holding 47900/47901/8771 and made
 // the next start fail with "port already in use".
 internal static class ChildJob
 {
@@ -1052,7 +1052,7 @@ internal sealed class Supervisor
     // it before the radio is touched instead of after its init.
     private static string PortProblem()
     {
-        var ports = new List<int> { 49876, 49877, 8771, 15353 };
+        var ports = new List<int> { 47900, 47901, 8771, 15353 };
         // 8772, the sending proxy, is left out: without it only sending fails,
         // and the send window says so. Receiving must not wait for it.
         foreach (int port in ports)
@@ -1141,7 +1141,7 @@ internal sealed class Supervisor
         if (busy != null)
         {
             // A previous run that was killed outright leaves backends holding
-            // 49876/49877/8771/15353. Reclaim only our own package's processes,
+            // 47900/47901/8771/15353. Reclaim only our own package's processes,
             // then look again before declaring failure.
             int reclaimed = ReclaimLeftovers();
             if (reclaimed > 0) busy = PortProblem();
@@ -1181,7 +1181,7 @@ internal sealed class Supervisor
                 { "AIRBRIDGE_PARENT_PID",
                   System.Diagnostics.Process.GetCurrentProcess().Id.ToString() },
             },
-            _root, "listening on 127.0.0.1:49876", _log, OnChildLine);
+            _root, "listening on 127.0.0.1:47900", _log, OnChildLine);
         var chain = new List<Child> { radio };
         chain.AddRange(NewLink());
         lock (_childrenLock)
@@ -1732,15 +1732,15 @@ internal static class RadioBinding
 /* Windows reserves "excluded port ranges" inside the dynamic range (49152+) at
  * every boot: WinNAT/HNS (Hyper-V, WSL 2, Docker, Windows Sandbox) takes random
  * blocks of 100 ports, and a reserved port refuses bind() with WSAEACCES although
- * nothing listens on it. The radio (49876) and the awdld <-> awdl_netd IPC
- * (49877) are compiled into the backends inside that range, so on some boots the
- * chain cannot start at all. A persistent administered exclusion keeps WinNAT
+ * nothing listens on it. The radio (47900) and the awdld <-> awdl_netd IPC
+ * (47901) lie below the default range since 2026-11-29, so this now only helps a
+ * PC whose dynamic range was set lower. A persistent administered exclusion keeps WinNAT
  * away from the two ports while ordinary programs can still bind them (checked
  * on the user's machine: a port in an administered range binds, one in a WinNAT
  * range fails with AccessDenied). */
 internal static class PortReservation
 {
-    public const int FirstPort = 49876;
+    public const int FirstPort = 47900;
     public const int PortCount = 2;
     public const string ReservedMarker = "reserved by Windows";
 
@@ -1839,37 +1839,8 @@ internal static class TrayIcons
         return Load(lightTaskbar ? ForLightTaskbar : ForDarkTaskbar, size);
     }
 
-    /* Real display scale (1.75 on a 175 % monitor). The process is DPI-unaware on
-     * purpose, so this has to be read on a temporarily aware thread. */
-    public static double RealScale()
-    {
-        IntPtr previous = IntPtr.Zero;
-        try
-        {
-            previous = SetThreadDpiAwarenessContext(new IntPtr(PerMonitorAwareV2));
-            uint dpi = GetDpiForSystem();
-            if (dpi > 0) return dpi / 96.0;
-        }
-        catch (Exception)
-        {
-        }
-        finally
-        {
-            if (previous != IntPtr.Zero)
-            {
-                try { SetThreadDpiAwarenessContext(previous); }
-                catch (Exception) { }
-            }
-        }
-        return 1.0;
-    }
-
-    /* Q59c: the supervisor is a DPI-unaware process, so SystemInformation.SmallIconSize
-     * reports the 96-DPI value (16) even on a 175 % display where the taskbar draws
-     * 28 px. Windows then stretched our 16 px frame, which looked thin and blurry.
-     * Asking for the real size first gives a frame that is drawn 1:1. The awareness
-     * switch is thread-scoped and put back immediately, so the rest of the UI keeps
-     * its current (unaware) layout. */
+    /* Q59c/Q73: ask Windows for the physical small-icon size at the active DPI so
+     * the tray can select a matching ICO frame instead of stretching 16 px art. */
     public static int SmallIconPixels()
     {
         IntPtr previous = IntPtr.Zero;
@@ -1932,6 +1903,7 @@ internal sealed class DeviceNameDialog : Form
 
     public DeviceNameDialog(string current)
     {
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "设备名称";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
@@ -2755,7 +2727,7 @@ internal sealed class TrayApp : ApplicationContext
         get { return Path.Combine(_supervisor.DataDirectory, "logs", "port-reserve.txt"); }
     }
 
-    /* The backends' ports 49876-49877 are in a range WinNAT reserved at boot.
+    /* The backends' ports 47900-47901 are in a range WinNAT reserved at boot.
      * Same shape as the first-run driver install: ask, one UAC, then start. */
     private void OfferPortReservation()
     {
@@ -2764,7 +2736,7 @@ internal sealed class TrayApp : ApplicationContext
         try
         {
             DialogResult answer = MessageBox.Show(
-                "Windows 这次开机把 DropBridge 要用的端口 49876–49877 保留给了 Hyper-V / WSL / Docker 的网络（WinNAT），后端因此启动不了。\n\n" +
+                "Windows 这次开机把 DropBridge 要用的端口 47900–47901 保留给了 Hyper-V / WSL / Docker 的网络（WinNAT），后端因此启动不了。\n\n" +
                 "点「是」后 Windows 会弹一次管理员确认，把这两个端口永久留给 DropBridge，以后开机不会再出现。\n" +
                 "修复时可能会短暂重启 WinNAT 服务，WSL / Docker 的网络会断开几秒。",
                 "DropBridge 端口被占用", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);

@@ -111,10 +111,10 @@ DropBridge —— 和 iPhone、iPad、Mac 用隔空投送互传（Windows，托�
     MI_02，蓝牙不碰）。过程记在 data\logs\driver-install.txt。
   - 托盘提示「网卡没有响应」：拔下网卡再插回，程序会自动重新启动后端。
   - 开机后提示「端口被占用」：装了 Hyper-V / WSL / Docker 的电脑，Windows 每次开机
-    会随机保留一批端口，可能正好占到 49876–49877。按弹窗点「是」并确认管理员权限，
+    会随机保留一批端口，可能正好占到 47900–47901。按弹窗点「是」并确认管理员权限，
     程序会把这两个端口永久留给 DropBridge（记录在 data\logs\port-reserve.txt）。
     手动做法（管理员终端）：net stop winnat，
-    netsh int ipv4 add excludedportrange protocol=tcp startport=49876 numberofports=2，
+    netsh int ipv4 add excludedportrange protocol=tcp startport=47900 numberofports=2，
     net start winnat。
   - 状态显示「多次失败，已停止」：用「复制诊断信息」或「打开日志」看原因，
     再手动点「重新启动后端」。

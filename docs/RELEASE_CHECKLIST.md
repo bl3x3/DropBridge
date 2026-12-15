@@ -34,6 +34,7 @@ Q68、Q69、Q70 三轮修复只提交了源码，没有编译过。当前代码�
 - [ ] `dist\DropBridge\DropBridge.exe --check` 返回 0，输出里没有 `MISSING`。
 - [ ] `VERSION.txt` 里的提交号等于要发布的提交，工作区干净（没有未提交改动混进包里）。
 - [ ] 包里有 `backend\beacon.ps1`、`setup\driver\`（INF、CAT、CER 三个文件）、`setup\Bind-WinUSB.cmd`、`setup\zadig-2.9.exe`、`tools\toast.ps1`、`tools\register.ps1`。
+- [ ] 包内 `setup\driver\airbridge-winusb.inf` 的 SHA-1 存在于 `airbridge-winusb.cat` 的签名成员里：对包目录跑 `tools\Assert-DriverPackage.ps1 -DriverDir dist\DropBridge\setup\driver` 应通过。2026-11-16 事故：v0.1.0-internal.1 的包内 INF 被转成 CRLF，与 cat 签名不符，用户机 pnputil 全部拒装；该检查已内置进两个打包脚本（不符即 throw），此条用于复核历史包与人工 staging。
 - [ ] `licenses\` 里有六个文件且内容各不相同：`DropBridge-LICENSE.txt`、`DropBridge-NOTICE.txt`、`WinAWDL-LICENSE.txt`、`WinAWDL-airdrop-LICENSE.txt`、`devourer-LICENSE.txt`、`OWL-COPYING.txt`（2026-11-10 修复了同名覆盖，未运行验证）。
 - [ ] 包里没有用户数据：没有 `data\`，没有开发机的密钥、日志、收到的文件。
 - [ ] 包内 `README.txt` 与要发布的行为一致（见第 6 部分）。
@@ -49,7 +50,7 @@ Q68、Q69、Q70 三轮修复只提交了源码，没有编译过。当前代码�
 - [ ] iPhone 能在隔空投送列表里看到这台电脑；发一张照片，落盘文件的哈希与原文件一致。
 - [ ] 发一个约 29 MB 的视频，记录字节数和墙钟时间，速度不低于此前的基线（29,456,959 B / 26.84 s，Q46）。这一项同时确认管道桥改成重叠 I/O 之后没有退步（Q70）。
 - [ ] 通知：收到图片弹出系统通知，「复制到剪贴板」可用；连续发 20 张以上照片时托盘菜单不卡（Q70）。
-- [ ] 退出：点「退出」后所有进程消失，四个端口（49876、49877、8771、UDP 15353）释放，再次启动不需要拔插网卡。
+- [ ] 退出：点「退出」后所有进程消失，四个端口（47900、47901、8771、UDP 15353）释放，再次启动不需要拔插网卡。
 
 ### Q68–Q70 改过的行为
 

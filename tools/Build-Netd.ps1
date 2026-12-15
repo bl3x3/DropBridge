@@ -1,7 +1,7 @@
 # Builds awdl_netd.exe (lwIP user-mode network stack).
 # lwIP 2.2.1 goes to build/deps/lwip; its contrib folder is in the same tree.
 #   git clone --depth 1 -b STABLE-2_2_1_RELEASE https://github.com/lwip-tcpip/lwip.git build/deps/lwip
-# -Test also runs the offline suites. They own ports 49877 and 15353, so never
+# -Test also runs the offline suites. They own ports 47901 and 15353, so never
 # run them beside a live chain.
 [CmdletBinding()]
 param([switch]$Test)
