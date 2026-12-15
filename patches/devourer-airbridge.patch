@@ -1,4 +1,4 @@
-﻿diff --git a/src/ChannelSwitchCompletion.h b/src/ChannelSwitchCompletion.h
+diff --git a/src/ChannelSwitchCompletion.h b/src/ChannelSwitchCompletion.h
 new file mode 100644
 index 0000000..7324c43
 --- /dev/null
@@ -118,7 +118,7 @@ index 3333575..9c7c9aa 100644
    /* fast_set_bandwidth cache: the values a full set_channel_bw computes for the
     * current channel, so a same-channel 20<->5/10 toggle can replay the
 diff --git a/src/jaguar2/HalmacJaguar2Fw.cpp b/src/jaguar2/HalmacJaguar2Fw.cpp
-index 07c1bba..c49d918 100644
+index 07c1bba..0461613 100644
 --- a/src/jaguar2/HalmacJaguar2Fw.cpp
 +++ b/src/jaguar2/HalmacJaguar2Fw.cpp
 @@ -1,4 +1,4 @@
@@ -127,21 +127,22 @@ index 07c1bba..c49d918 100644
  
  #include <array>
  #include <chrono>
-@@ -391,19 +391,34 @@ bool HalmacJaguar2Fw::dlfw_end_flow() {
+@@ -391,19 +391,35 @@ bool HalmacJaguar2Fw::dlfw_end_flow() {
    wlan_cpu_en(true);
    _logger->info("Jaguar2 DLFW: download OK, CPU enabled — polling FW boot");
  
 -  uint32_t cnt = 5000;
-+  /* Our fork (airbridge): the upstream budget is 5000 x 50 us = 250 ms. On
-+     this 8821CU the MCU occasionally reports later than that, and a timeout
-+     costs a full re-download through dlfw_enter's cpu-reset retry (~78 s
-+     measured). Poll for up to 1 s instead and log how long the boot really
-+     took, which is the only measurement of the transient we have. */
++  /* Our fork (airbridge): the limit is a time, not a number of polls. Each poll
++     is a USB control transfer of ~2 ms, so counting to 20000 "for up to 1 s"
++     waited 39 s for a boot that had already failed. Every boot that worked
++     reported within 24 ms (24 starts with a time); one not up by 1 s needs the
++     cpu-reset retry. Log how long it really took either way. */
 +  const auto started = std::chrono::steady_clock::now();
++  constexpr auto kReadyLimit = std::chrono::milliseconds(1000);
 +  uint32_t polls = 0;
    while (r16(REG_MCUFW_CTRL) != 0xC078) {
 -    if (cnt == 0) {
-+    if (polls >= 20000) {
++    if (std::chrono::steady_clock::now() - started >= kReadyLimit) {
        if ((r32(REG_FW_DBG7) & 0xFFFFFF00) == ILLEGAL_KEY_GROUP)
          _logger->error("Jaguar2 DLFW: illegal key");
 -      _logger->error("Jaguar2 DLFW: FW ready check failed (0x80 != 0xC078)");
