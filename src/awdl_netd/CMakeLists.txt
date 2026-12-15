@@ -7,7 +7,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(LWIP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../build/deps/lwip")
-set(LWIP_CONTRIB "${CMAKE_CURRENT_SOURCE_DIR}/../../build/deps/lwip-contrib")
+set(LWIP_CONTRIB "${CMAKE_CURRENT_SOURCE_DIR}/../../build/deps/lwip-contrib"
+    CACHE PATH "lwIP contrib tree; lwip/contrib inside the 2.2.x source works too")
 if(NOT EXISTS "${LWIP_DIR}/src/core/init.c")
     message(FATAL_ERROR "lwIP not found at ${LWIP_DIR}")
 endif()

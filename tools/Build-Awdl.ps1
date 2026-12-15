@@ -14,28 +14,15 @@ $root = Split-Path $PSScriptRoot -Parent
 $repo = Join-Path $root 'upstream\winawdl'
 $build = Join-Path $root 'build\awdl'
 
-function Find-CMake {
-    if ($env:CMAKE_EXE -and (Test-Path $env:CMAKE_EXE)) { return $env:CMAKE_EXE }
-    $command = Get-Command cmake.exe -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    $candidates = @(
-        'D:\VSBuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe',
-        'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe',
-        'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path $candidate) { return $candidate }
-    }
-    throw 'CMake not found. Set CMAKE_EXE or install the VS 2022 CMake component.'
-}
-
+. (Join-Path $PSScriptRoot 'Find-BuildTools.ps1')
 $cmake = Find-CMake
 
-$mingw = Get-ChildItem (Join-Path $root 'build\deps\vcpkg\downloads\tools\perl') -Directory -ErrorAction SilentlyContinue |
-    ForEach-Object { Join-Path $_.FullName 'c\bin' } |
-    Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } |
+# vcpkg's portable MinGW first, then an installed one.
+$mingw = @(Get-ChildItem (Join-Path $root 'build\deps\vcpkg\downloads\tools\perl') -Directory -ErrorAction SilentlyContinue |
+    ForEach-Object { Join-Path $_.FullName 'c\bin' }) + @($env:MINGW_BIN, 'C:\Program Files\mingw64\bin') |
+    Where-Object { $_ -and (Test-Path (Join-Path $_ 'gcc.exe')) } |
     Select-Object -First 1
-if (-not $mingw) { throw 'Portable MinGW not found under build/deps/vcpkg/downloads/tools/perl' }
+if (-not $mingw) { throw 'MinGW not found: set MINGW_BIN or run Setup-BuildDeps.ps1' }
 if (-not (Test-Path (Join-Path $repo 'upstream\owl\radiotap\radiotap.c'))) {
     throw 'OWL/radiotap submodule missing; run git -C upstream/winawdl submodule update --init --recursive'
 }
@@ -53,7 +40,9 @@ $configure = @(
     '-DCMAKE_BUILD_TYPE=Release',
     # The option defaults OFF (Wintun backend); set it every time so a fresh
     # build directory produces the awdld the product chain needs.
-    '-DAWDL_HOST_IPC=ON'
+    '-DAWDL_HOST_IPC=ON',
+    # Newer MinGW keeps clock_gettime64 in winpthreads; harmless for older ones.
+    '-DCMAKE_C_STANDARD_LIBRARIES=-lwinpthread -lkernel32 -luser32 -lshell32 -lole32 -ladvapi32'
 )
 & $cmake @configure
 if ($LASTEXITCODE -ne 0) { throw "awdld configure failed ($LASTEXITCODE)" }
