@@ -2318,8 +2318,8 @@ internal sealed class TrayApp : ApplicationContext
                         Ui(delegate { window.Heard(said); });
                     });
                 },
-                SendProblem, LogLine, AppIcon());
-            _sendWindow.FormClosed += delegate
+                SendProblem, LogLine);
+            _sendWindow.Closed += delegate
             {
                 _sendWindow = null;
                 if (!_beaconWanted) StopBeacon();
@@ -2331,7 +2331,8 @@ internal sealed class TrayApp : ApplicationContext
             StartBeacon();
             _sendWindow.Show();
         }
-        if (_sendWindow.WindowState == FormWindowState.Minimized) _sendWindow.WindowState = FormWindowState.Normal;
+        if (_sendWindow.WindowState == System.Windows.WindowState.Minimized)
+            _sendWindow.WindowState = System.Windows.WindowState.Normal;
         _sendWindow.Activate();
         _sendWindow.AddFiles(files);
     }
@@ -3751,7 +3752,7 @@ internal sealed class TrayApp : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         _icon.Visible = false;
-        if (_sendWindow != null) _sendWindow.Dispose();
+        if (_sendWindow != null) _sendWindow.CloseForExit();
         StopBeacon();
         var worker = new Thread(delegate()
         {

@@ -40,8 +40,8 @@ internal static class SendTextTest
                 SendText.Kind(null) == "" && SendText.Kind("X") == "", "kinds");
         Require(SendText.Size(0) == "0 KB" && SendText.Size(1500) == "2 KB" &&
                 SendText.Size(20000000) == "20.0 MB" && SendText.Size(1500000000) == "1.50 GB", "sizes");
-        Require(SendText.Progress("x", 10000000, 40000000, 2).EndsWith("5.0 MB/s，剩余约 6 秒"), "progress");
-        Require(SendText.Progress("x", 0, 40000000, 5).EndsWith("40.0 MB"), "nothing sent yet");
+        Require(SendText.Progress(10000000, 40000000, 2).EndsWith("5.0 MB/s，剩余约 6 秒"), "progress");
+        Require(SendText.Progress(0, 40000000, 5).EndsWith("40.0 MB"), "nothing sent yet");
         Require(SendText.Duration(125) == "2 分 5 秒", "duration");
         foreach (string reason in new[] { "gone", "not_a_file", "same_name", "unreadable", "no_answer",
                                           "unreachable", "stalled", "broken" })

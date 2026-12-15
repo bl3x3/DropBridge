@@ -7,15 +7,23 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
+using System.Linq;
 using System.IO;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
-using System.Windows.Forms;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
+
+internal interface ISendEngine : IDisposable
+{
+    void Say(Dictionary<string, object> command);
+}
 
 /* The sending process. Events arrive on a reader thread. */
-internal sealed class SendEngine : IDisposable
+internal sealed class SendEngine : ISendEngine
 {
     private readonly Process _process;
     private readonly object _writeGate = new object();
@@ -181,9 +189,9 @@ internal static class SendText
         return (bytes + 999) / 1000 + " KB";
     }
 
-    public static string Progress(string device, long done, long total, double seconds)
+    public static string Progress(long done, long total, double seconds)
     {
-        string text = "正在发送到 " + device + "：" + Size(done) + " / " + Size(total);
+        string text = Size(done) + " / " + Size(total);
         // The first second only fills buffers.
         if (seconds < 1 || done <= 0) return text;
         double rate = done / seconds;
@@ -218,18 +226,6 @@ internal static class SendText
         }
     }
 
-    public const string HowTo =
-        "正在查找附近的设备…\r\n\r\n" +
-        "iPhone / iPad：控制中心 → 隔空投送 → 所有人（10 分钟），并保持亮屏。\r\n" +
-        "Mac：访达 → 隔空投送 → 允许这些人发现我 → 所有人。";
-
-    public static string Shy(int count)
-    {
-        return "附近有 " + count + " 台设备没有接受这台电脑，所以没有列出。\r\n\r\n" +
-               "多半是它的隔空投送只对联系人开放：请在它上面改成「所有人」（iPhone 10 分钟后会自动改回去），" +
-               "保持亮屏，等十几秒。";
-    }
-
     /// <summary>The paths in a command line or pipe request: each one escaped, joined by '|'.</summary>
     public static string Join(IEnumerable<string> paths)
     {
@@ -249,151 +245,188 @@ internal static class SendText
     }
 }
 
-internal sealed class SendWindow : Form
+internal sealed class SendWindow : BridgeWindow
 {
     private sealed class Device
     {
-        public string Id;
-        public string Name;
-        public string Kind;
-
-        public override string ToString()
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Kind { get; set; }
+        public string Label
         {
-            return Kind.Length == 0 || Name.IndexOf(Kind, StringComparison.OrdinalIgnoreCase) >= 0
-                ? Name : Name + "（" + Kind + "）";
+            get { return Name.IndexOf(Kind, StringComparison.OrdinalIgnoreCase) >= 0 ? "" : Kind; }
         }
     }
 
-    private readonly Func<SendEngine> _start;
+    private sealed class Attachment
+    {
+        public string Path { get; private set; }
+        public string Name { get; private set; }
+        public long Length { get; private set; }
+        public string Size { get { return SendText.Size(Length); } }
+        public string Color { get; private set; }
+        public string Glyph { get; private set; }
+
+        public Attachment(string path)
+        {
+            Path = path;
+            Name = System.IO.Path.GetFileName(path);
+            try { Length = new FileInfo(path).Length; }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            switch (System.IO.Path.GetExtension(path).ToLowerInvariant())
+            {
+                case ".jpg": case ".jpeg": case ".heic": case ".heif": case ".png": case ".webp": case ".gif":
+                    Color = "#1AAB84";
+                    Glyph = "M2 3 H18 V17 H2 Z M2 14 L7 9 L11 13 L14 10 L18 14 M12 7 A1.3 1.3 0 1 0 14.6 7 A1.3 1.3 0 1 0 12 7";
+                    break;
+                case ".mov": case ".mp4": case ".avi": case ".m4v":
+                    Color = "#8265ED";
+                    Glyph = "M2 5 H13 V15 H2 Z M13 9 L18 6 V14 L13 11";
+                    break;
+                default:
+                    Color = System.IO.Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+                        ? "#EE5653" : "#358FF6";
+                    Glyph = "M4 2 H12 L16 6 V18 H4 Z M11 2 V7 H16 M7 11 H13 M7 14 H11";
+                    break;
+            }
+        }
+    }
+
+    private readonly Func<ISendEngine> _start;
     private readonly Func<string> _linkProblem;
     private readonly Action<string> _log;
     private readonly ListBox _files;
     private readonly ListBox _devices;
-    private readonly Label _filesLabel;
-    private readonly Label _howTo;
-    private readonly Label _status;
-    private readonly ProgressBar _progress;
     private readonly Button _send;
     private readonly Button _cancel;
-    private readonly Button _add;
-    private readonly Button _remove;
-    private readonly System.Windows.Forms.Timer _tick;
-    private readonly List<string> _paths = new List<string>();
-    private SendEngine _engine;
+    private readonly TextBlock _status;
+    private readonly ProgressBar _progress;
+    private readonly DispatcherTimer _tick = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+    private ISendEngine _engine;
     private int _engineStarts;
     private int _sends;
-    private string _sending; // id of the send in progress
+    private string _sending;
     private Device _target;
     private Stopwatch _accepted;
-    private bool _filesSent; // the next file added starts a new list
     private int _shy;
+    private bool _filesSent;
+    private bool _closed;
+    private bool _exiting;
+    private bool _help;
+    private bool _cancelling;
 
-    /// <summary>A send is in progress: the link must not be replaced under it.</summary>
     public bool Busy { get { return _sending != null; } }
 
-    /// <param name="start">Starts the sending process and connects it to Heard().</param>
-    /// <param name="linkProblem">Why sending cannot work now, or null.</param>
-    public SendWindow(Func<SendWindow, SendEngine> start, Func<string> linkProblem, Action<string> log, Icon icon)
+    public SendWindow(Func<SendWindow, ISendEngine> start, Func<string> linkProblem, Action<string> log)
+        : base("SendWindow.xaml", "DropBridge · 隔空投送", 572, 590, true)
     {
+        MinWidth = 456;
+        MinHeight = 490;
         _start = delegate { return start(this); };
         _linkProblem = linkProblem;
         _log = log;
-        Text = "DropBridge 发送文件";
-        Font = SystemFonts.MessageBoxFont;
-        SuspendLayout();
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
-        if (icon != null) Icon = icon;
-        StartPosition = FormStartPosition.CenterScreen;
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
-        ClientSize = new Size(480, 424);
-        AllowDrop = true;
-
-        _filesLabel = new Label { Location = new Point(12, 10), AutoSize = true };
-        _files = new ListBox
+        _files = Part<ListBox>("Files");
+        _devices = Part<ListBox>("Devices");
+        _send = Part<Button>("Send");
+        _cancel = Part<Button>("Cancel");
+        _status = Part<TextBlock>("Status");
+        _progress = Part<ProgressBar>("Progress");
+        using (var logo = TrayIcons.ForTaskbar(false, new System.Drawing.Size(64, 64)))
         {
-            IntegralHeight = false, SelectionMode = SelectionMode.MultiExtended, HorizontalScrollbar = true,
-        };
-        _add = new Button { Text = "添加…", Location = new Point(388, 32), Size = new Size(80, 28) };
-        _remove = new Button { Text = "移除", Location = new Point(388, 66), Size = new Size(80, 28) };
-        var devicesLabel = new Label { Text = "发给谁", Location = new Point(12, 140), AutoSize = true };
-        _devices = new ListBox { IntegralHeight = false };
-        _howTo = new Label
-        {
-            Text = SendText.HowTo, Dock = DockStyle.Fill, Padding = new Padding(8), BorderStyle = BorderStyle.FixedSingle,
-            BackColor = SystemColors.Window, ForeColor = SystemColors.GrayText,
-        };
-        _status = new Label { Location = new Point(12, 300), Size = new Size(456, 42) };
-        _progress = new ProgressBar { Location = new Point(12, 346), Size = new Size(456, 18), Maximum = 1000 };
-        _send = new Button { Text = "发送", Location = new Point(292, 380), Size = new Size(84, 32) };
-        _cancel = new Button { Text = "关闭", Location = new Point(384, 380), Size = new Size(84, 32) };
+            if (logo != null)
+                Part<Image>("Brand").Source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
+                    logo.Handle, Int32Rect.Empty, System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
+        }
 
-        _add.Click += delegate { ChooseFiles(); };
-        _remove.Click += delegate { RemoveSelected(); };
+        Part<Button>("Browse").Click += delegate { ChooseFiles(); };
+        Part<Button>("Add").Click += delegate { ChooseFiles(); };
+        Part<Button>("Instructions").Click += delegate { _help = !_help; ShowState(); };
         _send.Click += delegate { Send(); };
-        _cancel.Click += delegate { CancelOrClose(); };
-        _devices.SelectedIndexChanged += delegate { ShowState(); };
-        _devices.DoubleClick += delegate { Send(); };
-        _files.KeyDown += delegate(object sender, KeyEventArgs e)
+        _cancel.Click += delegate { CancelSend(); };
+        _devices.SelectionChanged += delegate { ShowState(); };
+        _devices.MouseDoubleClick += delegate(object sender, MouseButtonEventArgs e)
         {
-            if (e.KeyCode == Keys.Delete) RemoveSelected();
+            if (e.ChangedButton == MouseButton.Left &&
+                ItemsControl.ContainerFromElement(_devices, e.OriginalSource as DependencyObject) is ListBoxItem)
+                Send();
         };
-        DragEnter += delegate(object sender, DragEventArgs e)
-        {
-            e.Effect = !Busy && e.Data.GetDataPresent(DataFormats.FileDrop)
-                ? DragDropEffects.Copy : DragDropEffects.None;
+        _files.SelectionChanged += delegate {
+            Part<Button>("Remove").Visibility = VisibleWhen(_files.SelectedItems.Count > 0);
         };
-        DragDrop += delegate(object sender, DragEventArgs e)
-        {
-            AddFiles(e.Data.GetData(DataFormats.FileDrop) as string[]);
-        };
-        // The help text takes the place of the device list while that is empty.
-        Controls.AddRange(new Control[]
-        {
-            _filesLabel, InPanel(new Rectangle(12, 32, 366, 96), _files), _add, _remove, devicesLabel,
-            InPanel(new Rectangle(12, 162, 456, 128), _howTo, _devices), _status, _progress, _send, _cancel,
-        });
-        AcceptButton = _send;
-        ResumeLayout(false);
-        PerformLayout();
+        _files.InputBindings.Add(new KeyBinding(ApplicationCommands.Delete, Key.Delete, ModifierKeys.None));
+        CommandBindings.Add(new CommandBinding(ApplicationCommands.Delete, RemoveFiles,
+            delegate(object sender, CanExecuteRoutedEventArgs e) {
+                e.CanExecute = !Busy && (e.Parameter is Attachment || _files.SelectedItems.Count > 0);
+            }));
 
-        _tick = new System.Windows.Forms.Timer { Interval = 1000 };
+        AllowDrop = true;
+        PreviewDragOver += DragFiles;
+        PreviewDragEnter += DragFiles;
+        PreviewDragLeave += delegate { Highlight(false); };
+        PreviewDrop += delegate(object sender, DragEventArgs e) {
+            Highlight(false);
+            if (!Busy && e.Data.GetDataPresent(DataFormats.FileDrop))
+                AddFiles(e.Data.GetData(DataFormats.FileDrop) as string[]);
+            e.Handled = true;
+        };
         _tick.Tick += delegate { ShowState(); };
-        FormClosed += delegate
-        {
-            _tick.Dispose();
+        Loaded += delegate { StartDiscovery(); };
+        Closed += delegate {
+            _closed = true;
+            _tick.Stop();
             if (_engine != null) _engine.Dispose();
             _engine = null;
         };
-        Shown += delegate
-        {
-            StartEngine();
-            _tick.Start();
-        };
+        System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(this);
         ShowState();
     }
 
-    /* A list box scales its own height once more on a high-DPI screen and then
-     * covers what is below it; inside a panel it can only fill it. */
-    private static Panel InPanel(Rectangle bounds, params Control[] controls)
+    private void DragFiles(object sender, DragEventArgs e)
     {
-        var panel = new Panel { Bounds = bounds };
-        foreach (Control control in controls) control.Dock = DockStyle.Fill;
-        panel.Controls.AddRange(controls);
-        return panel;
+        bool canDrop = !Busy && e.Data.GetDataPresent(DataFormats.FileDrop);
+        e.Effects = canDrop ? DragDropEffects.Copy : DragDropEffects.None;
+        Highlight(canDrop);
+        e.Handled = true;
     }
 
-    protected override bool ProcessCmdKey(ref Message message, Keys keys)
+    private void Highlight(bool on)
     {
-        if (keys == (Keys.Control | Keys.V) && Clipboard.ContainsFileDropList())
+        var area = Part<Border>("DropArea");
+        area.SetResourceReference(Border.BorderBrushProperty, on ? "Tint" : "Line");
+        area.Background = on ? (System.Windows.Media.Brush)Resources["Selection"] : System.Windows.Media.Brushes.Transparent;
+    }
+
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.Control && !Busy)
         {
-            var paths = new List<string>();
-            foreach (string path in Clipboard.GetFileDropList()) paths.Add(path);
-            AddFiles(paths);
-            return true;
+            try
+            {
+                if (Clipboard.ContainsFileDropList()) AddFiles(Clipboard.GetFileDropList().Cast<string>());
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                Notice("剪贴板正在使用，请稍后再试。", "Warning");
+                ShowState();
+            }
+            e.Handled = true;
         }
-        return base.ProcessCmdKey(ref message, keys);
+        else if (e.Key == Key.Escape)
+        {
+            if (_help) { _help = false; ShowState(); }
+            else Close();
+            e.Handled = true;
+        }
+        base.OnPreviewKeyDown(e);
+    }
+
+    internal void StartDiscovery()
+    {
+        if (_closed || _tick.IsEnabled) return;
+        StartEngine();
+        _tick.Start();
+        ShowState();
     }
 
     private void StartEngine()
@@ -406,179 +439,213 @@ internal sealed class SendWindow : Form
         }
         catch (Exception error)
         {
+            if (_engine != null) _engine.Dispose();
             _engine = null;
             _log("send: cannot start the sending process: " + error.Message);
-            _status.Text = "发送程序启动不了，请看日志。";
         }
     }
 
     private void ChooseFiles()
     {
-        using (var dialog = new OpenFileDialog { Title = "选择要发送的文件", Multiselect = true })
-        {
-            if (dialog.ShowDialog(this) == DialogResult.OK) AddFiles(dialog.FileNames);
-        }
+        var dialog = new Microsoft.Win32.OpenFileDialog { Title = "选择要发送的文件", Multiselect = true };
+        if (dialog.ShowDialog(this) == true) AddFiles(dialog.FileNames);
     }
 
     public void AddFiles(IEnumerable<string> paths)
     {
-        if (paths == null || Busy) return;
+        if (paths == null || Busy || _closed) return;
         bool folder = false;
+        var existing = new HashSet<string>(_files.Items.Cast<Attachment>().Select(f => f.Path), StringComparer.OrdinalIgnoreCase);
         foreach (string path in paths)
         {
-            if (Directory.Exists(path))
-            {
-                folder = true;
-                continue;
-            }
+            if (Directory.Exists(path)) { folder = true; continue; }
             if (!File.Exists(path)) continue;
             if (_filesSent)
             {
                 _filesSent = false;
-                _paths.Clear();
-                _progress.Value = 0;
+                _files.Items.Clear();
+                existing.Clear();
+            }
+            if (existing.Add(path))
+            {
+                _files.Items.Add(new Attachment(path));
                 _status.Text = "";
             }
-            if (!_paths.Contains(path)) _paths.Add(path);
         }
+        if (folder) Notice("请先把文件夹压缩成 ZIP 文件，再发送。", "Warning");
         ShowFiles();
-        if (folder) _status.Text = "文件夹不能直接发送，请先压缩成 zip。";
-        ShowState();
     }
 
-    private void RemoveSelected()
+    private void RemoveFiles(object sender, ExecutedRoutedEventArgs e)
     {
         if (Busy) return;
-        for (int index = _files.SelectedIndices.Count - 1; index >= 0; index--)
-            _paths.RemoveAt(_files.SelectedIndices[index]);
+        var single = e.Parameter as Attachment;
+        if (single != null) _files.Items.Remove(single);
+        else foreach (var file in _files.SelectedItems.Cast<Attachment>().ToArray()) _files.Items.Remove(file);
+        _status.Text = "";
+        _filesSent = false;
         ShowFiles();
-        ShowState();
     }
 
     private void ShowFiles()
     {
-        long total = 0;
-        _files.BeginUpdate();
-        _files.Items.Clear();
-        foreach (string path in _paths)
-        {
-            long size = 0;
-            try { size = new FileInfo(path).Length; }
-            catch (Exception) { }
-            total += size;
-            _files.Items.Add(Path.GetFileName(path) + "   " + SendText.Size(size));
-        }
-        _files.EndUpdate();
-        _filesLabel.Text = _paths.Count == 0
-            ? "要发送的文件（可以拖进来，或按 Ctrl+V 粘贴）"
-            : "要发送的文件：" + _paths.Count + " 个，共 " + SendText.Size(total);
+        long total = _files.Items.Cast<Attachment>().Sum(file => file.Length);
+        Part<TextBlock>("Summary").Text = _files.Items.Count + " 个文件  ·  " + SendText.Size(total);
+        ShowState();
+    }
+
+    private static Visibility VisibleWhen(bool visible)
+    {
+        return visible ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void Notice(string text, string brush)
+    {
+        _status.Text = text;
+        _status.SetResourceReference(TextBlock.ForegroundProperty, brush);
     }
 
     private void ShowState()
     {
-        if (_files.Items.Count == 0) ShowFiles();
         string problem = Busy ? null : _linkProblem();
-        _howTo.Visible = _devices.Items.Count == 0;
-        _howTo.Text = problem ?? (_shy > 0 ? SendText.Shy(_shy) : SendText.HowTo);
-        _send.Enabled = !Busy && _engine != null && _paths.Count > 0 && _devices.SelectedItem != null;
-        _add.Enabled = _remove.Enabled = _devices.Enabled = !Busy;
-        _cancel.Text = Busy ? "取消" : "关闭";
+        if (_engine == null && _engineStarts > 0)
+            problem = "发送程序未运行，请关闭窗口后重试。若问题仍然存在，请查看日志。";
+        bool available = _devices.HasItems && problem == null;
+        bool hasStatus = !Busy && !_help && _status.Text.Length > 0;
+        Part<StackPanel>("Search").Visibility = VisibleWhen(!Busy && !_help && !available);
+        Part<StackPanel>("Recipients").Visibility = VisibleWhen(!Busy && !_help && available);
+        Part<StackPanel>("Help").Visibility = VisibleWhen(_help);
+        Part<StackPanel>("Transfer").Visibility = VisibleWhen(Busy);
+        Part<TextBlock>("SearchTitle").Text = problem != null ? "暂时无法发送" :
+            (_shy > 0 ? "有 " + _shy + " 台设备未开放接收" : "正在查找附近的设备");
+        Part<TextBlock>("SearchTip").Text = problem ?? "请将隔空投送设为「所有人（10 分钟）」，并保持亮屏。";
+        Part<Button>("Instructions").Visibility = VisibleWhen(!Busy);
+        Part<TextBlock>("InstructionsLabel").Visibility = VisibleWhen(!hasStatus);
+        Part<TextBlock>("InstructionsLabel").Text = _help ? "返回设备列表" : "看不到设备？";
+        _status.Visibility = VisibleWhen(hasStatus);
+        Part<Button>("Browse").Visibility = VisibleWhen(!_files.HasItems);
+        Part<DockPanel>("Queue").Visibility = VisibleWhen(_files.HasItems);
+        Part<DockPanel>("Queue").IsEnabled = !Busy;
+        _send.Content = _filesSent ? "再次发送" : "发送";
+        _send.Visibility = VisibleWhen(!Busy);
+        _send.IsEnabled = !Busy && !_help && _engine != null && available && _files.HasItems && _devices.SelectedItem != null;
+        _cancel.Visibility = VisibleWhen(Busy);
+        _cancel.IsEnabled = !_cancelling;
     }
 
     private void Send()
     {
-        if (!_send.Enabled) return;
+        ShowState();
+        if (!_send.IsEnabled) return;
         _target = (Device)_devices.SelectedItem;
         _sending = (++_sends).ToString();
+        _filesSent = false;
+        _status.Text = "";
         _accepted = null;
         _progress.Value = 0;
-        _status.Text = "正在连接 " + _target.Name + "…";
+        Part<DockPanel>("Meter").Visibility = Visibility.Collapsed;
+        Part<ContentControl>("Target").Content = _target;
+        TransferState("正在连接 " + _target.Name, "正在准备文件…");
         _engine.Say(new Dictionary<string, object>
         {
-            { "do", "send" }, { "id", _sending }, { "peer", _target.Id }, { "files", _paths.ToArray() },
+            { "do", "send" }, { "id", _sending }, { "peer", _target.Id },
+            { "files", _files.Items.Cast<Attachment>().Select(file => file.Path).ToArray() },
         });
-        _log("send: " + _paths.Count + " file(s) to a " + (_target.Kind.Length > 0 ? _target.Kind : "device"));
+        _log("send: " + _files.Items.Count + " file(s) to a " + (_target.Kind.Length > 0 ? _target.Kind : "device"));
         ShowState();
     }
 
-    private void CancelOrClose()
+    private void TransferState(string title, string detail)
     {
-        if (!Busy)
-        {
-            Close();
-            return;
-        }
-        _status.Text = "正在取消…";
+        Part<TextBlock>("TransferTitle").Text = title;
+        Part<TextBlock>("TransferDetail").Text = detail;
+    }
+
+    private void CancelSend()
+    {
+        if (!Busy || _cancelling) return;
+        _cancelling = true;
+        TransferState("正在取消发送", _target.Name);
         _engine.Say(new Dictionary<string, object> { { "do", "cancel" }, { "id", _sending } });
+        ShowState();
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    public void CloseForExit()
     {
-        if (Busy && e.CloseReason == CloseReason.UserClosing &&
-            MessageBox.Show(this, "文件还没有发完，确定要停止发送吗？", Text,
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-        {
-            e.Cancel = true;
-        }
-        base.OnFormClosing(e);
+        _exiting = true;
+        Close();
     }
 
-    /* Called on the UI thread with what the sending process said. */
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (Busy && !_exiting && MessageBox.Show(this, "文件还没有发完，确定要停止发送吗？", Title,
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+            e.Cancel = true;
+        base.OnClosing(e);
+    }
+
+    // Called on the UI thread with what the sending process said.
     public void Heard(Dictionary<string, object> said)
     {
-        if (IsDisposed || Disposing) return;
+        if (_closed) return;
         if (said == null)
         {
-            EngineEnded();
+            _log("send: the sending process ended");
+            if (_engine != null) _engine.Dispose();
+            _engine = null;
+            _devices.Items.Clear();
+            _shy = 0;
+            if (Busy) Finish(SendText.Failure("failed", "broken", _target.Name), "Warning");
+            if (_engineStarts < 3) StartEngine();
+            ShowState();
             return;
         }
         switch (SendText.Text(said, "event"))
         {
             case "peer":
-                AddDevice(SendText.Text(said, "id"), SendText.Text(said, "name"), SendText.Text(said, "model"));
-                break;
             case "peer_gone":
-                RemoveDevice(SendText.Text(said, "id"));
+                UpdateDevice(said);
                 break;
             case "unwilling":
                 _shy = (int)SendText.Number(said, "count");
                 break;
             case "send":
-                if (SendText.Text(said, "id") == _sending) Sent(said);
+                if (Busy && SendText.Text(said, "id") == _sending) Sent(said);
                 break;
             case "fatal":
                 _log("send: " + SendText.Text(said, "detail"));
-                _status.Text = "发送程序出错，请看日志。";
+                Notice("发送程序出错，请查看日志。", "Warning");
                 break;
         }
         ShowState();
     }
 
-    private void EngineEnded()
+    private void UpdateDevice(Dictionary<string, object> said)
     {
-        _log("send: the sending process ended");
-        if (_engine != null) _engine.Dispose();
-        _engine = null;
-        _devices.Items.Clear();
-        if (Busy) Finish(SendText.Failure("failed", "broken", _target.Name));
-        // One that keeps ending is not helped by starting it forever.
-        if (_engineStarts < 3) StartEngine();
-        else _status.Text = "发送程序出错，请关闭这个窗口后重试。";
-        ShowState();
-    }
-
-    private void AddDevice(string id, string name, string model)
-    {
-        RemoveDevice(id);
-        _devices.Items.Add(new Device { Id = id, Name = name ?? "未命名设备", Kind = SendText.Kind(model) });
-        if (_devices.Items.Count == 1 && !Busy) _devices.SelectedIndex = 0;
-    }
-
-    private void RemoveDevice(string id)
-    {
-        for (int index = _devices.Items.Count - 1; index >= 0; index--)
+        string id = SendText.Text(said, "id");
+        if (string.IsNullOrEmpty(id)) return;
+        Device old = _devices.Items.Cast<Device>().FirstOrDefault(d => d.Id == id);
+        if (SendText.Text(said, "event") == "peer_gone")
         {
-            if (((Device)_devices.Items[index]).Id == id) _devices.Items.RemoveAt(index);
+            if (old != null) _devices.Items.Remove(old);
+            return;
+        }
+        var device = new Device {
+            Id = id, Name = SendText.Text(said, "name") ?? "未命名设备",
+            Kind = SendText.Kind(SendText.Text(said, "model"))
+        };
+        if (old != null)
+        {
+            if (old.Name == device.Name && old.Kind == device.Kind) return;
+            int index = _devices.Items.IndexOf(old);
+            bool selected = old == _devices.SelectedItem;
+            _devices.Items[index] = device;
+            if (selected) _devices.SelectedItem = device;
+        }
+        else
+        {
+            _devices.Items.Add(device);
+            if (_devices.Items.Count == 1 && !Busy) _devices.SelectedIndex = 0;
         }
     }
 
@@ -590,38 +657,41 @@ internal sealed class SendWindow : Form
         switch (state)
         {
             case "asking":
-                _status.Text = "请在 " + _target.Name + " 上点「接受」…";
+                if (!_cancelling) TransferState("等待对方接受", "请在 " + _target.Name + " 上点「接受」。");
                 return;
             case "sending":
+                if (_cancelling) return;
                 if (_accepted == null) _accepted = Stopwatch.StartNew();
-                _progress.Value = total > 0 ? (int)Math.Min(1000, done * 1000 / total) : 0;
-                _status.Text = SendText.Progress(_target.Name, done, total, _accepted.Elapsed.TotalSeconds);
+                _progress.Value = total > 0 ? Math.Min(1000, Math.Max(0, done * 1000.0 / total)) : 0;
+                Part<TextBlock>("Percent").Text = (int)(_progress.Value / 10) + "%";
+                Part<DockPanel>("Meter").Visibility = Visibility.Visible;
+                TransferState("正在发送到 " + _target.Name, SendText.Progress(done, total, _accepted.Elapsed.TotalSeconds));
                 return;
             case "finishing":
-                _status.Text = "已经发完，正在等 " + _target.Name + " 存好…";
+                if (!_cancelling) TransferState("等待对方保存", _target.Name);
                 return;
             case "sent":
                 _filesSent = true;
-                _progress.Value = 1000;
                 double seconds = _accepted == null ? 0 : _accepted.Elapsed.TotalSeconds;
                 _log("send: done, " + total + " bytes in " + seconds.ToString("0.0") + " s");
-                Finish("已发送到 " + _target.Name + "：" + SendText.Size(total) + "，用时 " +
-                       SendText.Duration(seconds) + "。");
+                Finish("已发送到 " + _target.Name + "  ·  " + SendText.Size(total) +
+                    (seconds > 0 ? "  ·  " + SendText.Duration(seconds) : ""), "Success");
                 return;
             default:
                 string reason = SendText.Text(said, "reason");
                 _log("send: " + state + " " + reason + " " + SendText.Text(said, "detail"));
-                _progress.Value = 0;
-                Finish(SendText.Failure(state, reason, _target.Name));
+                Finish(SendText.Failure(state, reason, _target.Name), state == "cancelled" ? "Muted" : "Warning");
                 return;
         }
     }
 
-    private void Finish(string text)
+    private void Finish(string text, string brush)
     {
         _sending = null;
         _accepted = null;
-        _status.Text = text;
+        _cancelling = false;
+        Part<DockPanel>("Meter").Visibility = Visibility.Collapsed;
+        Notice(text, brush);
     }
 }
 

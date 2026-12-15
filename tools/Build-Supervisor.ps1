@@ -12,7 +12,7 @@ param([switch]$Test)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$source = @('Program.cs', 'SendWindow.cs') | ForEach-Object { Join-Path $root "src\supervisor\$_" }
+$source = @('Program.cs', 'BridgeWindow.cs', 'SendWindow.cs') | ForEach-Object { Join-Path $root "src\supervisor\$_" }
 $outDir = Join-Path $root 'build\supervisor\Release'
 $out = Join-Path $outDir 'DropBridge.exe'
 $icon = Join-Path $root 'assets\dropbridge.ico'
@@ -51,8 +51,15 @@ if (-not (Test-Path (Join-Path $wpf 'PresentationCore.dll'))) {
 if (-not (Test-Path (Join-Path $wpf 'PresentationCore.dll'))) {
     throw "WPF reference assemblies not found in $wpf (needed for HEIC still copies)"
 }
-$wpfArgument = @("/r:$wpf\PresentationCore.dll", "/r:$wpf\WindowsBase.dll",
-                 "/r:$framework\System.Xaml.dll")
+$wpfArgument = @("/r:$wpf\PresentationCore.dll", "/r:$wpf\PresentationFramework.dll",
+                 "/r:$wpf\WindowsBase.dll", "/r:$wpf\WindowsFormsIntegration.dll",
+                 "/r:$framework\System.Xaml.dll", "/codepage:65001")
+# Use the same embedded views in the app and the offline UI tests. No loose
+# markup is read from the install folder.
+foreach ($view in 'BridgeStyles.xaml', 'SendWindow.xaml') {
+    $path = Join-Path $root "src\supervisor\$view"
+    $wpfArgument += "/resource:$path,$view"
+}
 
 & $csc /nologo /target:winexe /optimize+ "/out:$out" "/win32manifest:$manifest" @iconArgument @resourceArgument @wpfArgument `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.Web.Extensions.dll $source
@@ -119,4 +126,12 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "send test compile failed: $LASTEXITCODE" }
     & $sendTest
     if ($LASTEXITCODE -ne 0) { throw "send test failed: $LASTEXITCODE" }
+
+    $windowTest = Join-Path $outDir 'window_test.exe'
+    & $csc /nologo /target:exe /main:WindowTest "/out:$windowTest" "/win32manifest:$manifest" @resourceArgument @wpfArgument `
+        /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.Web.Extensions.dll $source `
+        (Join-Path $root 'src\supervisor\window_test.cs')
+    if ($LASTEXITCODE -ne 0) { throw "window test compile failed: $LASTEXITCODE" }
+    & $windowTest (Join-Path $outDir 'views')
+    if ($LASTEXITCODE -ne 0) { throw "window test failed: $LASTEXITCODE" }
 }

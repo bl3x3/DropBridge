@@ -1,0 +1,375 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      Background="{DynamicResource Canvas}" ClipToBounds="True">
+  <Grid.Resources>
+    <!-- Keep the file list readable while edits are disabled during a send. -->
+    <Style TargetType="ListBox">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBox">
+            <ScrollViewer Focusable="False" CanContentScroll="True" Background="Transparent"
+                          HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                          VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}">
+              <ItemsPresenter/>
+            </ScrollViewer>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="11"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Track x:Name="PART_Track" IsDirectionReversed="True">
+              <Track.Thumb>
+                <Thumb>
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                      <Border Background="Transparent" Padding="3">
+                        <Border Background="{DynamicResource Muted}" Opacity=".52" CornerRadius="3"/>
+                      </Border>
+                    </ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+            </Track>
+            <ControlTemplate.Triggers>
+              <Trigger Property="Orientation" Value="Horizontal">
+                <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+          <Setter Property="Height" Value="11"/>
+          <Setter Property="Width" Value="Auto"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <!-- Artwork stays sharp at fractional display scales. All devices share one
+         view box, so changing models doesn't move the name or selection ring. -->
+    <DataTemplate x:Key="Portrait">
+      <Grid Width="88" Height="88">
+        <Ellipse Margin="5" Fill="{DynamicResource Halo}"/>
+        <Viewbox Margin="6">
+          <Canvas Width="76" Height="76">
+            <Ellipse Width="76" Height="76">
+              <Ellipse.Fill>
+                <LinearGradientBrush StartPoint=".25,0" EndPoint=".8,1">
+                  <GradientStop Color="#CFF2FF"/>
+                  <GradientStop Color="#83BFFF" Offset="1"/>
+                </LinearGradientBrush>
+              </Ellipse.Fill>
+            </Ellipse>
+            <Grid x:Name="Screen" Width="28" Height="54" Canvas.Left="24" Canvas.Top="11">
+              <Border Background="#172030" CornerRadius="7" BorderThickness=".8" BorderBrush="#545762"/>
+              <Border Margin="2.3" CornerRadius="5">
+                <Border.Background>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint=".8,1">
+                    <GradientStop Color="#F4E7FF"/>
+                    <GradientStop Color="#8777FE" Offset=".28"/>
+                    <GradientStop Color="#333297" Offset=".48"/>
+                    <GradientStop Color="#61DCFF" Offset=".51"/>
+                    <GradientStop Color="#1574FD" Offset=".8"/>
+                    <GradientStop Color="#0A3497" Offset="1"/>
+                  </LinearGradientBrush>
+                </Border.Background>
+              </Border>
+              <Border x:Name="Camera" Width="9" Height="2.7" Margin="0,4,0,0" VerticalAlignment="Top"
+                      Background="#11131A" CornerRadius="2"/>
+            </Grid>
+            <Grid x:Name="Laptop" Visibility="Collapsed" Width="76" Height="76">
+              <Ellipse>
+                <Ellipse.Fill>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop Color="#EEDFFF"/><GradientStop Color="#AC9AFF" Offset="1"/>
+                  </LinearGradientBrush>
+                </Ellipse.Fill>
+              </Ellipse>
+              <Border Width="48" Height="32" Margin="0,0,0,2" Background="#242331" CornerRadius="3,3,1,1">
+                <Border Margin="2,2,2,3" CornerRadius="1">
+                  <Border.Background>
+                    <LinearGradientBrush StartPoint="0,.2" EndPoint="1,.8">
+                      <GradientStop Color="#242673"/><GradientStop Color="#9068FF" Offset=".37"/>
+                      <GradientStop Color="#FFA2D9" Offset=".54"/><GradientStop Color="#7D52FB" Offset=".56"/>
+                      <GradientStop Color="#2C38B7" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Border.Background>
+                </Border>
+              </Border>
+              <Path Data="M9,53 H67 Q66,57 62,57 H14 Q10,57 9,53Z" Stroke="#69667E" StrokeThickness=".5">
+                <Path.Fill>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#FFFFFF"/><GradientStop Color="#9094A6" Offset="1"/>
+                  </LinearGradientBrush>
+                </Path.Fill>
+              </Path>
+              <Path Data="M33,53 H43 Q43,54.5 41,54.5 H35 Q33,54.5 33,53" Fill="#8D8DA0"/>
+            </Grid>
+            <Path x:Name="Unknown" Visibility="Collapsed" Data="M22 35 A16 16 0 0 1 54 35 M28 35 A10 10 0 0 1 48 35 M38 34 L28 49 H48 Z"
+                  Stroke="White" StrokeThickness="3" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Canvas>
+        </Viewbox>
+      </Grid>
+      <DataTemplate.Triggers>
+        <DataTrigger Binding="{Binding Kind}" Value="Mac">
+          <Setter TargetName="Screen" Property="Visibility" Value="Collapsed"/>
+          <Setter TargetName="Laptop" Property="Visibility" Value="Visible"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Kind}" Value="iPad">
+          <Setter TargetName="Screen" Property="Width" Value="40"/>
+          <Setter TargetName="Screen" Property="Canvas.Left" Value="18"/>
+          <Setter TargetName="Camera" Property="Visibility" Value="Collapsed"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Kind}" Value="">
+          <Setter TargetName="Screen" Property="Visibility" Value="Collapsed"/>
+          <Setter TargetName="Unknown" Property="Visibility" Value="Visible"/>
+        </DataTrigger>
+      </DataTemplate.Triggers>
+    </DataTemplate>
+    <Style x:Key="Peer" TargetType="ListBoxItem">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="ToolTip" Value="{Binding Name}"/>
+      <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <StackPanel Width="130" Margin="0,3,0,5">
+              <Grid Width="88" Height="88">
+                <ContentPresenter ContentTemplate="{StaticResource Portrait}"/>
+                <Ellipse x:Name="Ring" StrokeThickness="2.5"/>
+                <Grid x:Name="Check" Visibility="Hidden" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,1,1">
+                  <Ellipse Width="24" Height="24" Fill="{DynamicResource Action}" Stroke="{DynamicResource Canvas}" StrokeThickness="2"/>
+                  <Path Data="M7.5 12 L10.5 15 L16.5 9" Stroke="White" StrokeThickness="2" StrokeLineJoin="Round"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                </Grid>
+              </Grid>
+              <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" TextAlignment="Center"
+                         Foreground="{DynamicResource Ink}" Margin="6,7,6,0"/>
+              <TextBlock Text="{Binding Label}" Style="{DynamicResource SecondaryText}" TextAlignment="Center"/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Ring" Property="Stroke" Value="{DynamicResource Waves}"/></Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="Ring" Property="Stroke" Value="{DynamicResource Tint}"/>
+                <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="FileRow" TargetType="ListBoxItem">
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border x:Name="Row" Height="48" CornerRadius="10" Padding="10,0,6,0" Background="Transparent">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="38"/><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="36"/>
+                </Grid.ColumnDefinitions>
+                <Border Width="30" Height="30" Background="{Binding Color}" CornerRadius="8" HorizontalAlignment="Left">
+                  <Path Data="{Binding Glyph}" Stroke="White" StrokeThickness="1.6" StrokeLineJoin="Round"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="5"/>
+                </Border>
+                <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{Binding Name}" TextTrimming="CharacterEllipsis"
+                           ToolTip="{Binding Path}" Foreground="{DynamicResource Ink}"/>
+                <TextBlock Grid.Column="2" Margin="12,0,4,0" VerticalAlignment="Center" Style="{DynamicResource SecondaryText}" Text="{Binding Size}"/>
+                <Button Grid.Column="3" Style="{DynamicResource ButtonBase}" Padding="0" Width="26" Height="26"
+                        Command="ApplicationCommands.Delete" CommandParameter="{Binding}" ToolTip="移除文件" AutomationProperties.Name="移除文件">
+                  <Path Data="M1 1 L9 9 M9 1 L1 9" Style="{DynamicResource CaptionGlyph}"/>
+                </Button>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+              <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource Selection}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Grid.Resources>
+
+  <Grid.RowDefinitions>
+    <RowDefinition Height="48"/>
+    <RowDefinition Height="1.15*" MinHeight="212" MaxHeight="330"/>
+    <RowDefinition Height="*"/>
+    <RowDefinition Height="82"/>
+  </Grid.RowDefinitions>
+
+  <!-- Very soft concentric waves behind discovery, with a fade into the file area. -->
+  <Grid Grid.RowSpan="2" IsHitTestVisible="False" ClipToBounds="True">
+    <Grid.OpacityMask>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#65FFFFFF"/><GradientStop Offset=".37" Color="White"/>
+        <GradientStop Offset="1" Color="Transparent"/>
+      </LinearGradientBrush>
+    </Grid.OpacityMask>
+    <Rectangle Fill="{DynamicResource Mist}"/>
+    <Grid Width="684" Height="684" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="-180,-300,-180,-280">
+      <Grid.OpacityMask>
+        <RadialGradientBrush RadiusX=".5" RadiusY=".5">
+          <GradientStop Color="White"/><GradientStop Color="#70FFFFFF" Offset=".65"/><GradientStop Color="Transparent" Offset="1"/>
+        </RadialGradientBrush>
+      </Grid.OpacityMask>
+      <Ellipse Fill="{DynamicResource Halo}"/>
+      <Ellipse Width="598" Height="598" Stroke="{DynamicResource Waves}"/>
+      <Ellipse Width="462" Height="462" Stroke="{DynamicResource Waves}"/>
+      <Ellipse Width="342" Height="342" Stroke="{DynamicResource Waves}"/>
+      <Ellipse Width="234" Height="234" Stroke="{DynamicResource Waves}"/>
+      <Ellipse Width="150" Height="150" Stroke="{DynamicResource Waves}"/>
+    </Grid>
+  </Grid>
+  <Rectangle Grid.Row="1" Height="72" VerticalAlignment="Bottom" IsHitTestVisible="False" Fill="{DynamicResource Canvas}">
+    <Rectangle.OpacityMask>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="Transparent"/><GradientStop Color="White" Offset="1"/>
+      </LinearGradientBrush>
+    </Rectangle.OpacityMask>
+  </Rectangle>
+
+  <DockPanel Margin="21,2,10,0" LastChildFill="False">
+    <Border Width="26" Height="26" Background="{DynamicResource Ocean}" CornerRadius="7">
+      <Image x:Name="Brand" Width="21" Height="21" RenderOptions.BitmapScalingMode="HighQuality"/>
+    </Border>
+    <TextBlock Text="DropBridge" FontSize="16" VerticalAlignment="Center" FontWeight="SemiBold" Margin="8,0,0,1"/>
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+      <Button x:Name="Minimize" Style="{DynamicResource CaptionButton}" AutomationProperties.Name="最小化" ToolTip="最小化">
+        <Path Style="{DynamicResource CaptionGlyph}" Data="M1,1 H12"/>
+      </Button>
+      <Button x:Name="Zoom" Style="{DynamicResource CaptionButton}" AutomationProperties.Name="最大化或还原" ToolTip="最大化或还原">
+        <Rectangle Width="11" Height="11" RadiusX="2" RadiusY="2" Stroke="{DynamicResource Muted}" StrokeThickness="1.3"/>
+      </Button>
+      <Button x:Name="CloseWindow" Style="{DynamicResource CaptionButton}" AutomationProperties.Name="关闭" ToolTip="关闭">
+        <Path Style="{DynamicResource CaptionGlyph}" Data="M1,1 L11,11 M1,11 L11,1"/>
+      </Button>
+    </StackPanel>
+  </DockPanel>
+  <Grid Grid.Row="1" Margin="20,0,20,4">
+    <StackPanel x:Name="Search" VerticalAlignment="Center">
+      <Grid Width="94" Height="94" Margin="0,0,0,18">
+        <Ellipse Fill="{DynamicResource Ocean}" Stroke="#80FFFFFF" StrokeThickness="1.4">
+          <Ellipse.Effect><DropShadowEffect Color="#226FE7" Opacity=".32" BlurRadius="22" ShadowDepth="6" Direction="270"/></Ellipse.Effect>
+        </Ellipse>
+        <Path Data="M27,69 A30,30 0 1 1 67,69 M33,62 A21,21 0 1 1 61,62 M39,55 A12,12 0 1 1 55,55"
+              Stroke="White" StrokeThickness="3.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+        <Path Data="M47 48 L33 74 H61 Z" Stroke="White" StrokeThickness="2.6" StrokeLineJoin="Round" Fill="White"/>
+      </Grid>
+      <TextBlock x:Name="SearchTitle" Style="{DynamicResource Headline}" Text="正在查找附近的设备"/>
+      <TextBlock x:Name="SearchTip" Style="{DynamicResource SecondaryText}" TextWrapping="Wrap" TextAlignment="Center"
+                 Margin="4,7,4,0" LineHeight="21"/>
+    </StackPanel>
+    <StackPanel x:Name="Recipients" Visibility="Collapsed" VerticalAlignment="Center">
+      <TextBlock Style="{DynamicResource Headline}" Text="选择接收设备" Margin="0,0,0,14"/>
+      <ListBox x:Name="Devices" HorizontalAlignment="Center" Background="Transparent" BorderThickness="0"
+               ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+               ItemContainerStyle="{StaticResource Peer}" AutomationProperties.Name="附近的设备">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+      </ListBox>
+    </StackPanel>
+    <StackPanel x:Name="Transfer" Visibility="Collapsed" VerticalAlignment="Center">
+      <ContentControl x:Name="Target" HorizontalAlignment="Center" ContentTemplate="{StaticResource Portrait}" Margin="0,0,0,12"/>
+      <TextBlock x:Name="TransferTitle" Style="{DynamicResource Headline}"/>
+      <TextBlock x:Name="TransferDetail" Style="{DynamicResource SecondaryText}" TextAlignment="Center" Margin="0,7,0,0"
+                 TextWrapping="Wrap" MaxHeight="48" TextTrimming="CharacterEllipsis"/>
+    </StackPanel>
+    <StackPanel x:Name="Help" Visibility="Collapsed" VerticalAlignment="Center" MaxWidth="408">
+      <TextBlock Style="{DynamicResource Headline}" Text="打开隔空投送" Margin="0,0,0,12"/>
+      <TextBlock FontWeight="SemiBold" Text="iPhone 或 iPad"/>
+      <TextBlock TextWrapping="Wrap" Margin="0,3,0,12" Style="{DynamicResource SecondaryText}" LineHeight="20"
+                 Text="打开控制中心，长按网络设置区域。轻点「隔空投送」，选择「所有人（10 分钟）」，并保持亮屏。"/>
+      <TextBlock FontWeight="SemiBold" Text="Mac"/>
+      <TextBlock TextWrapping="Wrap" Margin="0,3,0,0" Style="{DynamicResource SecondaryText}" LineHeight="20"
+                 Text="打开访达的「隔空投送」，允许所有人发现这台 Mac。"/>
+    </StackPanel>
+  </Grid>
+
+  <Grid Grid.Row="2" Margin="26,0">
+    <Border Background="{DynamicResource Panel}" CornerRadius="21">
+      <Border.Effect><DropShadowEffect Direction="270" BlurRadius="18" ShadowDepth="4" Opacity=".08" Color="#142B50"/></Border.Effect>
+    </Border>
+    <Border x:Name="DropArea" BorderThickness="1" BorderBrush="{DynamicResource Line}" Background="Transparent" CornerRadius="21">
+      <Grid>
+        <Button x:Name="Browse" Style="{DynamicResource ButtonBase}" AutomationProperties.Name="选择文件" Padding="0">
+          <StackPanel>
+            <Viewbox Width="76" Height="60" Margin="0,0,0,9">
+              <Canvas Width="82" Height="64">
+                <Path Data="M4 15 Q4 9 10 9 H29 Q32 9 35 12 L39 16 H70 Q76 16 76 22 V52 Q76 58 70 58 H10 Q4 58 4 52 Z"
+                      Fill="#288CEB"/>
+                <Rectangle Width="60" Height="35" Canvas.Left="9" Canvas.Top="19" RadiusX="3" RadiusY="3" Fill="#C3E4FF"/>
+                <Rectangle Width="60" Height="34" Canvas.Left="10" Canvas.Top="22" RadiusX="3" RadiusY="3" Fill="White"/>
+                <Path Data="M2 31 Q1 26 7 26 H73 Q79 26 78 31 L76 52 Q75 58 69 58 H11 Q5 58 4 52 Z" Stroke="#9DEAFF">
+                  <Path.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint=".15,1">
+                      <GradientStop Color="#89DEFF"/><GradientStop Offset="1" Color="#36A3FC"/>
+                    </LinearGradientBrush>
+                  </Path.Fill>
+                </Path>
+                <Ellipse Width="24" Height="24" Canvas.Left="55" Canvas.Top="38" Fill="#087DFA" Stroke="#FAFFFFFF" StrokeThickness="2"/>
+                <Path Data="M67 45 V55 M62 50 H72" Stroke="White" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              </Canvas>
+            </Viewbox>
+            <TextBlock HorizontalAlignment="Center" Foreground="{DynamicResource Ink}" FontSize="16">拖放文件到这里，或<Run Foreground="{DynamicResource Tint}">选择文件</Run></TextBlock>
+            <TextBlock HorizontalAlignment="Center" Style="{DynamicResource SecondaryText}" Margin="0,6,0,0" FontWeight="Normal"
+                       Text="也可以按 Ctrl + V 粘贴"/>
+          </StackPanel>
+        </Button>
+        <DockPanel x:Name="Queue" Visibility="Collapsed" Margin="11,6,11,10">
+          <DockPanel DockPanel.Dock="Top" Margin="8,0,0,0" Height="42">
+            <Button x:Name="Add" Style="{DynamicResource ButtonBase}" DockPanel.Dock="Right">
+              <StackPanel Orientation="Horizontal">
+                <Path Data="M6 0 V12 M0 6 H12" Stroke="{DynamicResource Tint}" StrokeThickness="1.6" VerticalAlignment="Center"/>
+                <TextBlock Text="添加" Margin="5,0,0,0"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="Remove" Style="{DynamicResource ButtonBase}" DockPanel.Dock="Right" Command="ApplicationCommands.Delete"
+                    Visibility="Collapsed" Content="移除所选"/>
+            <TextBlock x:Name="Summary" VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
+          <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Margin="5,0,5,4" DockPanel.Dock="Top"/>
+          <ListBox x:Name="Files" BorderThickness="0" Background="Transparent" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                   VirtualizingPanel.ScrollUnit="Pixel" ItemContainerStyle="{StaticResource FileRow}"
+                   SelectionMode="Extended" AutomationProperties.Name="要发送的文件"/>
+        </DockPanel>
+      </Grid>
+    </Border>
+  </Grid>
+
+  <DockPanel Grid.Row="3" Margin="26,0,26,3" LastChildFill="True">
+    <Button x:Name="Send" Style="{DynamicResource ActionButton}" Content="发送" IsDefault="True" DockPanel.Dock="Right" Margin="14,0,0,0"/>
+    <Button x:Name="Cancel" Style="{DynamicResource QuietButton}" Content="取消发送" Visibility="Collapsed" DockPanel.Dock="Right" Margin="14,0,0,0"/>
+    <DockPanel>
+      <Button x:Name="Instructions" Style="{DynamicResource ButtonBase}" HorizontalAlignment="Left" Margin="-6,0,0,0" ToolTip="隔空投送帮助">
+        <StackPanel Orientation="Horizontal">
+          <Border Width="16" Height="16" CornerRadius="8" BorderThickness="1.3" BorderBrush="{DynamicResource Tint}" VerticalAlignment="Center">
+            <TextBlock Text="?" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="11" Margin="0,-1,0,0"/>
+          </Border>
+          <TextBlock x:Name="InstructionsLabel" Text="看不到设备？" Margin="6,0,0,0"/>
+        </StackPanel>
+      </Button>
+      <TextBlock x:Name="Status" Visibility="Collapsed" VerticalAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                 FontWeight="SemiBold" FontSize="13" LineHeight="20" MaxHeight="60" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+      <DockPanel x:Name="Meter" Visibility="Collapsed" VerticalAlignment="Center">
+        <TextBlock x:Name="Percent" DockPanel.Dock="Right" TextAlignment="Right" Width="52" FontWeight="SemiBold"/>
+        <ProgressBar x:Name="Progress" Minimum="0" Maximum="1000" Height="7" AutomationProperties.Name="发送进度">
+          <ProgressBar.Template>
+            <ControlTemplate TargetType="ProgressBar">
+              <Grid x:Name="PART_Track">
+                <Border CornerRadius="3.5" Background="{DynamicResource Track}"/>
+                <Border x:Name="PART_Indicator" CornerRadius="3.5" HorizontalAlignment="Left" Background="{DynamicResource Action}"/>
+              </Grid>
+            </ControlTemplate>
+          </ProgressBar.Template>
+        </ProgressBar>
+      </DockPanel>
+    </DockPanel>
+  </DockPanel>
+</Grid>
