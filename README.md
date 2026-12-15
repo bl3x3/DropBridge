@@ -7,246 +7,280 @@
 
 # DropBridge
 
-**在 Windows 上用隔空投送和 iPhone、iPad、Mac 互传文件**
+**让 Windows 电脑用隔空投送和 iPhone、iPad、Mac 互传文件**
 
-iPhone 不用装 App · 不依赖 WSL2 或虚拟机 · 不影响电脑原有 Wi-Fi
+手机不用装 App · 不需要同一个 Wi-Fi · 不影响电脑原来的网络
 
-[![平台](https://img.shields.io/badge/平台-Windows%2010%20%2F%2011%20x64-0078D4)](#使用)
-[![网卡](https://img.shields.io/badge/网卡-RTL8821CU-555)](#使用)
-[![状态](https://img.shields.io/badge/状态-内部测试-orange)](#状态与限制)
+[![平台](https://img.shields.io/badge/平台-Windows%2010%20%2F%2011%20x64-0078D4)](#需要准备什么)
+[![网卡](https://img.shields.io/badge/网卡-RTL8821CU-555)](#需要准备什么)
+[![状态](https://img.shields.io/badge/状态-内部测试-orange)](#当前状态)
 [![许可证](https://img.shields.io/badge/许可证-MIT-green)](LICENSE)
 
-[使用](#使用) · [工作原理](#工作原理) · [从源码构建](#从源码构建) · [状态与限制](#状态与限制) · [文档](#文档)
+[开始使用](#开始使用) · [遇到问题](#遇到问题) · [工作原理](#工作原理) · [从源码构建](#从源码构建) · [当前状态](#当前状态)
 
 </div>
 
 ---
 
-DropBridge 是一个常驻托盘的程序。它通过 WinUSB 直接驱动一张专用的 **RTL8821CU USB 无线网卡**，在用户态跑 AWDL（隔空投送底层的无线协议），让 Apple 设备把电脑当成普通的隔空投送设备。
+DropBridge 是一个托盘小程序。它用一张专用的 USB 无线网卡和 Apple 设备直接通信，所以 iPhone 的隔空投送列表里会出现你的电脑，电脑也能把文件发给附近的 Apple 设备。
 
-## 使用
+- **接收**：照片、视频、文件直接存进文件夹并弹出通知，图片可以一键复制。
+- **发送**：选文件、选设备，对方点「接受」即可；也可以在资源管理器里右键发送。
+- **自动恢复**：后台组件出错时自动重启，不用手动处理。
 
-### 需要什么
+和 Mac 近距离实测：接收约 20 MB/s，发送约 17 MB/s。测试条件和 iPhone 的数据见[当前状态](#当前状态)。
+
+> 本仓库是 [ndpyzwy-0w0/DropBridge](https://github.com/ndpyzwy-0w0/DropBridge) 的 fork，在原项目上增加了发送功能，并改进了速度和稳定性。
+
+## 开始使用
+
+### 需要准备什么
 
 | | |
 | --- | --- |
-| 系统 | Windows 10 / 11 x64，系统自带 .NET Framework 4.8 即可 |
-| 网卡 | RTL8821CU，USB ID `0bda:c820`（只验证过这个 ID），建议直插不经 Hub |
-| 权限 | 首次运行需要一次管理员权限，用于安装 WinUSB 驱动 |
-| 蓝牙 | 建议有。用于发 beacon 帮 iPhone 发现电脑，没有也能收但更慢 |
+| 电脑 | Windows 10 / 11，64 位 |
+| 网卡 | RTL8821CU 芯片的 USB 无线网卡，USB ID 为 `0bda:c820`（只验证过这一个）。请直接插在电脑上，不要经过 Hub |
+| 权限 | 第一次运行需要一次管理员权限，用来安装网卡驱动 |
+| 蓝牙 | 建议有。它帮 iPhone 更快发现电脑，没有也能用 |
 
-### 安装前须知
+### 安装前请先看
 
-- **这张网卡会被 DropBridge 独占。** 首次运行会把 RTL8821CU 的 Wi-Fi 接口（MI_02）换成 WinUSB，之后它**不能再用来上网**。如果你平时就靠这张 USB 网卡联网，请先准备好别的联网方式（电脑内置 Wi-Fi、网线或另一张网卡）。
-- **只会动 `0bda:c820` 这一个 ID。** 驱动包只匹配 `USB\VID_0BDA&PID_C820&MI_02`，不会改其他网卡；但同型号的卡插在电脑上都会被绑定。
-- **网卡自带的蓝牙可能挤掉电脑内置蓝牙。** Windows 同一时间只允许一个蓝牙收发器工作，插卡后内置蓝牙可能离线（AirPods、蓝牙鼠标断开）。临时办法：设备管理器 → 蓝牙 → 右键 **Realtek Bluetooth Adapter** → 禁用设备（[#12](https://github.com/ndpyzwy-0w0/DropBridge/pull/12) 会让托盘自动处理）。
-- **随时可以恢复。** 恢复原厂驱动的步骤见下方「[恢复网卡原来的驱动](#恢复网卡原来的驱动)」。
+- **这张网卡会归 DropBridge 专用，不能再用来上网。** 如果你正靠它联网，请先准备别的上网方式。以后可以[换回原来的驱动](#把网卡恢复成普通网卡)。
+- **同型号的网卡都会受影响。** 驱动只认 `0bda:c820` 的 Wi-Fi 部分，不碰其他型号的网卡。
+- **电脑自带的蓝牙可能会断开。** Windows 同一时间只用一个蓝牙，网卡自带的蓝牙可能把它挤掉，影响 AirPods 或蓝牙鼠标。处理办法：设备管理器 → 蓝牙 → 右键 **Realtek Bluetooth Adapter** → 禁用设备。
 
 ### 安装
 
-1. 把 `DropBridge-portable.zip` 解压到可写目录（如 `D:\DropBridge`，不要放 Program Files）。
-2. 插上网卡，双击 `DropBridge.exe`，程序只在通知区域放一个托盘图标。
-3. 首次运行会询问并通过 UAC 把网卡的 **MI_02（Wi-Fi）接口**换成 WinUSB（MI_00/MI_01 不动），日志在 `data\logs\driver-install.txt`。失败时可用托盘「安装驱动（首次使用）」重试，或按 `setup\README.txt`（仓库中 [packaging/setup/README.txt](packaging/setup/README.txt)）用 Zadig 手动绑定。
-4. 等待 40–90 秒网卡初始化，托盘提示就绪。首次成功启动会自动开启「开机自启」。
+从[发布页](https://github.com/bl3x3/DropBridge/releases)下载 `DropBridge-portable.zip`（内部测试版，没有代码签名），也可以[从源码构建](#从源码构建)。原仓库的[发布版](https://github.com/ndpyzwy-0w0/DropBridge/releases)没有发送窗口和这里的提速。
+
+1. 把压缩包解压到普通文件夹，例如 `D:\DropBridge`。不要放进 `C:\Program Files`，那里默认没有写入权限。
+2. 插上网卡，双击 `DropBridge.exe`。程序没有主窗口，只在右下角显示一个托盘图标。
+3. 按提示同意安装驱动。每台电脑只需要一次。
+4. 等约 10 秒，托盘提示就绪后就能用了。
+
+第一次启动成功后会自动打开「开机自启」，可以在托盘菜单的「设置」里关掉。
 
 ### 接收文件
 
-iPhone 分享 → 隔空投送 → 选 **DropBridge**。
+在 iPhone 上点分享 → 隔空投送 → **DropBridge**。
 
-- 文件默认存到 `data\received\`，双击托盘图标即可打开。
-- 收到后弹出通知，图片可一键复制到剪贴板。
-- 实况照片和 HEIC 默认额外生成 `<原名>-still.jpg`，方便直接查看。
+文件默认存到 `data\received\`，双击托盘图标就能打开。实况照片和 HEIC 会多存一张 `原名-still.jpg`，方便在电脑上查看，不需要可以关掉。
 
 ### 发送文件
 
-托盘菜单 →「发送文件…」，选文件（可拖放、可粘贴），选设备，点「发送」，对方点「接受」。
+1. 让对方打开接收。iPhone / iPad：控制中心 → 隔空投送 → **所有人（10 分钟）**，并保持亮屏。
+2. 右键托盘图标 →「发送文件…」，选择、拖入或粘贴文件。
+3. 选中设备，点「发送」，对方点「接受」。
 
-- iPhone / iPad 先设为：控制中心 → 隔空投送 → **所有人（10 分钟）**，并保持亮屏。
-- 勾选托盘菜单「添加到右键『发送到』菜单」后，可以在资源管理器里直接右键发送。
-- 文件夹要先压缩成 zip。
-- 列表里没有你的设备时，见下面的常见问题。
+在托盘菜单的「设置」里勾选「添加到右键『发送到』菜单」后，可以直接在资源管理器里右键发送。文件夹请先压缩成 zip。
 
-### 托盘菜单
-
-右键托盘图标：查看状态、发送文件、打开/更改接收文件夹、打开日志、复制诊断信息、开机自启、安装驱动、修改设备名称、清理通知注册信息、蓝牙 beacon 开关、实况图单图副本开关、传完自动刷新连接、刷新连接（约 1 秒）、重新启动后端（约 10 秒）、退出。
-
-后端异常退出会自动重启，连续失败 5 次后停止，需手动「重新启动后端」。设置保存在 `data\settings.ini`。
-
-### 数据放在哪
-
-程序数据都在程序文件夹内，不写 `%LOCALAPPDATA%`，不装服务：
-
-```text
-DropBridge\
-├─ DropBridge.exe   托盘程序，唯一入口
-├─ backend\         radio / bridge / awdld / awdl_netd / python / receiver / beacon.ps1
-├─ setup\           WinUSB 驱动包；手动绑定用的 Bind-WinUSB.cmd + Zadig
-├─ tools\           Start-Chain.ps1（控制台调试，默认 dry-run）等
-└─ data\            settings.ini、keys\（升级时保留）、received\、logs\<会话>\
-```
-
-写入系统的只有：HKCU 开机自启项、勾选后才有的「发送到」快捷方式、通知用的开始菜单快捷方式和 `dropbridge://` 协议、WinUSB 驱动包及其自签证书。
-
-### 升级和卸载
-
-- **升级**：覆盖 `DropBridge.exe` 和 `backend\`，保留 `data\`。
-- **卸载**：托盘里取消「开机自启」、点「清理通知注册信息」、退出，删除文件夹。要让网卡重新能上网，按下面「恢复网卡原来的驱动」操作。
-
-### 恢复网卡原来的驱动
-
-让 RTL8821CU 重新作为普通 Wi-Fi 网卡使用。先退出 DropBridge，然后用**管理员 PowerShell** 执行：
-
-```powershell
-# 1. 从驱动库删除 DropBridge 的 WinUSB 驱动包（同时解除设备绑定）
-Get-WindowsDriver -Online |
-    Where-Object { $_.OriginalFileName -like '*\airbridge-winusb.inf' } |
-    ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }
-
-# 2. 重新扫描硬件，Windows 会装回 Realtek 驱动（netrtwlanu.inf）
-pnputil /scan-devices
-```
-
-没有恢复时拔插一次网卡或重启电脑。如果系统里从来没有装过 Realtek 驱动，需要接网线或用其他网卡连上 Windows 更新，或者去 Realtek / 网卡厂商官网下载驱动。
-
-不想用命令行的话：`pnputil /enum-drivers` 找到「原始名称」为 `airbridge-winusb.inf` 的那一项，记下它的 `oemNN.inf`，然后执行 `pnputil /delete-driver oemNN.inf /uninstall /force`。
-
-可选：删除自签证书。`certlm.msc` → 「受信任的根证书颁发机构」和「受信任的发布者」→ 证书 → 删除 `DropBridge WinUSB Driver`。
-
-### 常见问题
+## 遇到问题
 
 <details>
-<summary><b>手机列表里看不到 DropBridge</b></summary>
+<summary><b>手机上看不到这台电脑</b></summary>
 
-确认托盘状态为「运行中」、beacon 开着，再点「刷新连接」（约 1 秒）。正常时 `awdld.log` 里有 `peers 1`。
+1. 右键托盘图标，看状态是不是「运行中」。
+2. 点「刷新连接」，等约 5 秒再试，让手机认出新的地址。
+3. 还不行，点「重新启动后端」，约 10 秒。
 </details>
 
 <details>
-<summary><b>托盘提示「网卡没有响应…请把网卡拔下来、重新插上」</b></summary>
+<summary><b>发送窗口里看不到我的 iPhone，或显示「没有接受这台电脑」</b></summary>
 
-拔下网卡再插回，程序会自动重新启动后端。
+通常是 iPhone 处于「仅联系人」。改成「所有人（10 分钟）」，保持亮屏，等十几秒。10 分钟后它会自动改回去，需要时再设一次。
+</details>
+
+<details>
+<summary><b>提示「网卡没有响应」</b></summary>
+
+把网卡拔下来再插回去，程序会自动重新启动。如果经常出现，换一个 USB 口，并注意网卡散热。
 </details>
 
 <details>
 <summary><b>速度突然很慢</b></summary>
 
-不用操作。传输速度低于约 0.4 MB/s 时，程序会在传完后自动重启网卡，并在退出前改用 20 MHz。两台 iPhone 同时开隔空投送也会明显变慢（Q51）。
+一般不用处理。速度低于约 0.4 MB/s 或数据中途断掉时，程序会在这次传输结束后重启网卡，并换用更窄的频宽（80 → 40 → 20 MHz），直到程序退出。
+
+靠近一些、减少中间的遮挡会更快。两台 iPhone 同时打开隔空投送时会明显变慢，目前没有解决办法。
 </details>
 
 <details>
-<summary><b>发送时列表里没有我的 iPhone</b></summary>
+<summary><b>又提示要安装驱动</b></summary>
 
-1. 把 iPhone 的隔空投送改成「所有人（10 分钟）」，保持亮屏，等十几秒。10 分钟后它会自动改回「仅联系人」。
-2. 窗口显示「没有接受这台电脑」时，对方回绝了这台电脑的证书，通常是它仍处于「仅联系人」。改成「所有人」后稍等即可。2026-12-15 已用 iPhone 实测发送成功，见 [docs/SEND_PATH.md](docs/SEND_PATH.md)。
+Windows 更新有时会把网卡换回 Realtek 的驱动。按提示点「是」，程序会换回来，并在 Windows 更新里隐藏那个驱动。
 </details>
 
 <details>
-<summary><b>Windows 弹 SmartScreen 警告</b></summary>
+<summary><b>提示「端口被占用」</b></summary>
 
-程序没有代码签名，属预期现象。
+先确认没有同时运行另一个 DropBridge。装过 Hyper-V、WSL 或 Docker 的电脑可能会预留程序要用的端口 47900–47901，按提示点「是」就能修复。
 </details>
 
-## 开发
+<details>
+<summary><b>Windows 弹出 SmartScreen 警告</b></summary>
 
-### 工作原理
+程序没有代码签名，所以会有这个提示。
+</details>
 
-```text
-iPhone ──AWDL──▶ RTL8821CU（MI_02 = WinUSB）
-  └▶ airbridge_radio.exe    devourer 用户态驱动（libusb），TCP 47900
-  └▶ radio_pipe_bridge.exe  命名管道 ↔ TCP
-  └▶ awdld.exe              OWL 的 AWDL 控制面（打补丁，走 IPC 后端）
-  └▶ awdl_netd.exe          lwIP 用户态网络栈、mDNS 与 TCP 8771 代理
-  └▶ receiver.py            AirDrop TLS / HTTP / DVZip 接收、落盘
+还没解决时，点托盘菜单「诊断与维护」→「复制诊断信息」，连同 `data\logs\` 里的日志一起反馈。
 
-发送：sending.py（窗口打开时才运行）──▶ awdl_netd 的 8772 出站代理 ──▶ 同一条链路
-```
-
-`DropBridge.exe`（C# WinForms）负责按序拉起后端、看门狗、设置、通知和驱动安装。各组件为独立进程，避免 GPL-2.0（devourer）与 GPL-3.0（OWL）代码混合。
-
-固定配置为信道 149 / 40 MHz（速度异常时退回 20 MHz）、Windows 担任同步主控、`social` 信道序列、TCP 合并开启，均由真机对比确定，背景见 [docs/FINAL_PLAN.md](docs/FINAL_PLAN.md) 和 [docs/STATUS.md](docs/STATUS.md)。
-
-### 仓库结构
+## 数据、升级和卸载
 
 ```text
-src/         supervisor（托盘）、sfx、radio_usb、awdl_netd、beacon
-patches/     对 devourer、WinAWDL、OWL 的补丁
-tools/       构建、打包、诊断脚本和测试
-packaging/   包内 README、WinUSB 驱动包、手动绑定工具
-assets/      图标
-docs/        计划、审计、排障记录、工作队列
-evidence/    日志、抓包摘要、测试记录
-upstream/    上游原样副本（不入库），按 docs/sources.lock.json 恢复
+DropBridge\
+├─ DropBridge.exe   主程序
+├─ backend\         后台组件
+├─ setup\           网卡驱动，以及手动安装驱动的工具
+├─ tools\           通知和调试脚本
+└─ data\            设置、密钥、收到的文件、日志
 ```
 
-### 从源码构建
+- **升级**：退出程序，覆盖 `DropBridge.exe` 和 `backend\`，保留 `data\`。
+- **卸载**：在托盘菜单的「设置」里取消「开机自启」和「发送到」，在「诊断与维护」里点「清理通知注册信息」，退出后删除文件夹。
+- **写进系统的内容**：开机自启、「发送到」快捷方式（勾选后才有）、通知用的快捷方式和 `dropbridge://` 协议、网卡驱动及其自签证书。不安装 Windows 服务。
 
-需要 Windows 10/11 x64、Visual Studio 2022（MSVC + CMake）、PowerShell、Git。依赖都放在 `build\deps\`，不改系统 PATH。
+### 把网卡恢复成普通网卡
 
-**1. 恢复上游并打补丁。** 按 [docs/sources.lock.json](docs/sources.lock.json) 把五个上游仓库克隆到 `upstream\<name>`（winawdl 需带子模块），然后运行 `.\tools\Apply-AwdlPatches.ps1`。
+先退出 DropBridge，再用**管理员 PowerShell** 运行：
 
-**2. 准备依赖。** 运行 `.\tools\Setup-BuildDeps.ps1 -WithOpenSsl`；另外手动放置 lwIP 与 lwip-contrib 到 `build\deps\`（Q50 用 `STABLE-2_2_1_RELEASE`），以及 Python 3.12 embeddable + `cryptography` 到 `build\python-embed`。
+```powershell
+# 1. 删除 DropBridge 的网卡驱动
+Get-WindowsDriver -Online |
+    Where-Object { $_.OriginalFileName -like '*\airbridge-winusb.inf' } |
+    ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }
 
-**3. 编译。**
+# 2. 重新扫描，让 Windows 装回原来的驱动
+pnputil /scan-devices
+```
+
+没有恢复时，拔插一次网卡或重启电脑。如果电脑里已经没有 Realtek 的驱动，需要先用别的方式联网，让 Windows 更新下载，或从网卡厂商官网获取。DropBridge 可能在 Windows 更新里隐藏过这个驱动，更新找不到它时，请直接安装厂商驱动。
+
+想删掉自签证书：运行 `certlm.msc`，在「受信任的根证书颁发机构」和「受信任的发布者」里删除 `DropBridge WinUSB Driver`。
+
+## 工作原理
+
+隔空投送底层用的是 Apple 的无线协议 AWDL，Windows 不支持。DropBridge 直接驱动网卡，自己实现了这一整套：
+
+```text
+Apple 设备
+   │  AWDL 无线
+   ▼
+RTL8821CU 网卡（WinUSB）
+   ▼
+airbridge_radio     驱动网卡：频宽、速率、聚合收发
+   ▼
+radio_pipe_bridge   在两个程序之间转发
+   ▼
+awdld               AWDL 协议：发现、主控选举、信道时隙
+   ▼
+awdl_netd           独立的 TCP/IP 网络栈（lwIP）
+   ▼
+receiver.py         接收：加密连接、解包、存盘
+sending.py          发送：查找设备、传输，只在发送窗口打开时运行
+```
+
+`DropBridge.exe` 负责启动、监视和重启这些组件，并提供托盘菜单、通知和发送窗口。组件之间只用本机连接。它们分成独立的程序，是因为用到的开源代码许可证不同，不能混在一起。
+
+几个关键设计：
+
+- **信道 149，默认 80 MHz 频宽。** 信号不好时自动换用更低的速率，持续太慢时退到更窄的频宽。
+- **空闲时每秒去一次信道 6。** Apple 设备也会这样做，方便互相发现。传输中不切换，只在对方离开的 65 毫秒里暂停发数据：网卡里压着数据时换信道，会让它彻底卡死。
+- **电脑担任主控。** 由它决定双方什么时候在哪个信道，这样不会错开。
+
+## 从源码构建
+
+需要 Windows 10/11 x64、Visual Studio 2022 或 2026（带 C++、CMake 和 Windows SDK）、MinGW、Git、PowerShell。依赖都放在 `build\deps\`，不改系统设置。
+
+**1. 取得上游源码。** 按 [docs/sources.lock.json](docs/sources.lock.json) 里的提交，把 `winawdl`（带子模块）和 `devourer` 克隆到 `upstream\`。另外三个仓库只用于查阅和完整性检查，编译用不到。
+
+```powershell
+git -C upstream\winawdl submodule update --init --recursive
+.\tools\Apply-AwdlPatches.ps1
+```
+
+devourer 的补丁由 `Build-Radio.ps1` 自动应用。
+
+**2. 准备依赖。**
+
+```powershell
+git clone --depth 1 -b v1.0.30 https://github.com/libusb/libusb.git build\deps\libusb-src
+git clone --depth 1 -b STABLE-2_2_1_RELEASE https://github.com/lwip-tcpip/lwip.git build\deps\lwip
+```
+
+- MinGW：把环境变量 `MINGW_BIN` 设成它的 `bin` 文件夹。
+- Python：把 Python 3.12 embeddable 和 `cryptography` 放进 `build\python-embed`，版本见 [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md) 第 7 节。
+
+libusb 和 MinGW 也可以交给 vcpkg：运行 `.\tools\Setup-BuildDeps.ps1 -WithOpenSsl`。
+
+**3. 编译并测试。**
 
 ```powershell
 .\tools\Build-Radio.ps1
 .\tools\Build-Awdl.ps1
-cmake -S src\awdl_netd -B build\awdl_netd -A x64
-cmake --build build\awdl_netd --config Release
-ctest --test-dir build\awdl_netd -C Release
+.\tools\Build-Netd.ps1 -Test        # 会占用 DropBridge 的端口，先退出正在运行的程序
 .\tools\Build-Supervisor.ps1 -Test
 ```
 
 **4. 打包。**
 
 ```powershell
-.\tools\Package-Distributable.ps1
-dist\DropBridge\DropBridge.exe --check     # 应 exit 0
+.\tools\Package-Distributable.ps1   # 生成 dist\DropBridge 和 dist\DropBridge-portable.zip
+dist\DropBridge\DropBridge.exe --check
 ```
 
-细节见 [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md) 和 [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md)。
+### 仓库结构
 
-> [!IMPORTANT]
-> 诊断脚本（`Inspect-Hardware.ps1`、`Check-Binding.ps1`、`Collect-Session.ps1`、`analyze_session.py` 等）在 `tools/`。初始化网卡、发射无线帧、换驱动均需用户授权，见 [AGENTS.md](AGENTS.md)。
+```text
+src/         托盘、网卡程序、网络栈、发送、蓝牙广播
+patches/     对 devourer、WinAWDL、OWL 的补丁
+tools/       构建、打包、诊断脚本和测试
+packaging/   安装包里的说明和驱动
+docs/        设计、排查记录、工作队列
+evidence/    测试日志
+upstream/    上游源码（不入库）
+```
 
-### 文档
+参与开发前请先看 [AGENTS.md](AGENTS.md)：初始化网卡、发射无线信号、更换驱动都需要使用者同意。
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/WORK_QUEUE.md](docs/WORK_QUEUE.md) | **进度以此为准**，每项附证据 |
-| [WORK_LOG.md](WORK_LOG.md) | 工作记录 |
-| [docs/STATUS.md](docs/STATUS.md) | 当前状态快照 |
-| [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) | 发布前核对清单 |
-| [docs/FINAL_PLAN.md](docs/FINAL_PLAN.md) · [PLAN.md](docs/PLAN.md) · [PHASE0_AUDIT.md](docs/PHASE0_AUDIT.md) | 方案、计划与审计 |
-| [docs/LICENSE_MATRIX.md](docs/LICENSE_MATRIX.md) | 许可证核查 |
-| [docs/SEND_PATH.md](docs/SEND_PATH.md) | 发送方向的实现、排查记录和现状 |
+| [docs/WORK_QUEUE.md](docs/WORK_QUEUE.md) | 每一项工作的进度和证据，以它为准 |
+| [docs/SEND_PATH.md](docs/SEND_PATH.md) | 发送功能的实现 |
+| [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md) · [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) | 构建和打包细节 |
+| [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) | 正式发布前要完成的事 |
+| [docs/STATUS.md](docs/STATUS.md) · [WORK_LOG.md](WORK_LOG.md) | 历史状态和工作记录 |
 
-## 状态与限制
+## 当前状态
 
-源码实现、本机编译、本机硬件、真实文件传输四层分开记录。2026-12-15 的改动（Q74–Q77）已编译，与 Mac 上的测试程序做了多轮实测，用户用 iPhone 确认收发正常；**待机唤醒、拔插网卡还没有复测**。
+内部测试中。
 
-| 实测（真实文件字节 / 墙钟时间） | 结果 | 出处 |
+### 实测速度
+
+| 内容 | 频宽 | 结果 |
 | --- | --- | --- |
-| Mac → 电脑，30 MB × 6 | 8.8–10.0 MB/s | Q75 |
-| 电脑 → Mac，20 MB × 20 | 4.9–7.5 MB/s | Q76 |
-| 双向各 20 次、其间刷新连接 6 次 | 40/40 成功 | Q75 / Q76 |
-| 电脑 → iPhone，4,197,888 B × 2 | 0.9 s / 1.5 s（4.7 / 2.8 MB/s） | Q77 |
-| iPhone → 电脑，907,264 B 照片 | 约 0.1 s | Q75 |
-| iPhone → 电脑，1,207,111 B 图片（旧版） | 1.23 s（0.98 MB/s） | Q45 |
-| iPhone → 电脑，29,456,959 B 视频（旧版） | 26.84 s（1.10 MB/s） | Q46 / Q54 |
-| 两台 iPhone 同时在线（旧版） | 0.08–0.12 MB/s | Q51 |
+| Mac → 电脑，60 MB | 80 MHz | 中位 19.8 MB/s（13.7–24.4） |
+| 电脑 → Mac，60 MB | 80 MHz | 中位 17.4 MB/s（13.3–18.0） |
+| 两个方向同时进行 | 80 MHz | 接收 14.6 MB/s，发送 11.1 MB/s（中位） |
+| 连续收发 30 分钟 | 80 MHz | 272 次（约 16 GB）全部成功，内容校验一致 |
+| 电脑 → iPhone，4.2 MB，两次 | 40 MHz | 0.9 秒、1.5 秒 |
+| iPhone → 电脑，0.9 MB 照片 | 40 MHz | 约 0.1 秒 |
 
-**未解决**
+前四行来自同一次 30 分钟的连续测试，测于 2026-12-16：Mac 上用的是测试程序，按隔空投送协议传输，距离很近；每轮之后刷新一次连接，所以接收的都是刚连上的第一个文件，连着传时更快（中位 22.7 MB/s）。iPhone 用的是系统自带的隔空投送，测于 2026-12-15。
 
-- iPhone 上只测过几 MB 的小文件，大文件速度未测（Q75 / Q77）
-- 首次传输后发现丢失：找到并修复了可能的根因，Mac 上连续多次传输正常，iPhone 传完后再次发送正常，长时间使用待观察；多机降速未处理（Q51 / Q74）
-- 24 小时常驻测试未完成（Q7）
-- `/Discover` 分块解析过严（Q43）
-- 驱动「未绑定 → 已绑定」未真机验证（Q53）
+### 还没验证
 
-**对外分发前还缺**：Realtek 固件再分发授权、代码签名、干净机器验收（Q13）、WinUSB 回滚演练、包内第三方许可证文本补全。详见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)。
+- iPhone 在 80 MHz 下的收发，以及大文件。
+- 待机唤醒、拔插网卡后的自动恢复。
+- 24 小时不间断运行。
+
+### 正式发布前还缺
+
+代码签名、Realtek 固件的再分发许可、在干净电脑上的完整安装测试。详见 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)。
 
 ## 许可证
 
-本仓库原创代码和文档采用 [MIT](LICENSE)。第三方组件、`patches/` 补丁及链接 GPL 代码的二进制（`airbridge_radio.exe` 为 GPL-2.0，`awdld.exe` 为 GPL-3.0-or-later）保持各自许可证，因此发布包整体不能当作 MIT 分发。范围见 [NOTICE](NOTICE) 和 [docs/LICENSE_MATRIX.md](docs/LICENSE_MATRIX.md)。
+本仓库自己的代码和文档采用 [MIT](LICENSE)。第三方组件和 `patches/` 里的补丁保持各自的许可证；`airbridge_radio.exe` 为 GPL-2.0，`awdld.exe` 为 GPL-3.0-or-later，因此安装包整体不能当作 MIT 分发。详见 [NOTICE](NOTICE) 和 [docs/LICENSE_MATRIX.md](docs/LICENSE_MATRIX.md)。
 
-<sub>项目原名 AirBridge32，对用户显示名自 2026-10-30 起为 DropBridge（Q49）；内部组件仍沿用 airbridge 前缀。</sub>
+项目建立在 [devourer](https://github.com/OpenIPC/devourer)、[WinAWDL](https://github.com/raph559/winawdl)、[OWL](https://github.com/seemoo-lab/owl) 和 [lwIP](https://github.com/lwip-tcpip/lwip) 之上。
+
+<sub>项目原名 AirBridge32，内部组件仍沿用 airbridge 前缀。</sub>
