@@ -22,6 +22,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Run) { Write-Warning 'Diagnostic mode uses the upstream auto-accept receiver. Use DropBridge.exe for approval and device trust.' }
 $root = Split-Path $PSScriptRoot -Parent
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 

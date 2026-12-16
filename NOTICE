@@ -15,6 +15,9 @@ change the terms under which combined binaries must be distributed:
   GPL-3.0-or-later.
 - Bundled third-party programs and libraries (libusb, Zadig, lwIP, Python and
   its packages) keep their own licences.
+- The tray receiver uses pyOpenSSL (Apache-2.0) and typing_extensions
+  (PSF-2.0). Their licence files ship in the respective .dist-info folders
+  under backend/python/Lib/site-packages.
 - upstream/ is not part of this repository.
 
 See docs/LICENSE_MATRIX.md for the per-component review.

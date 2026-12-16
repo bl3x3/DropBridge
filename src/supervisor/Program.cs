@@ -234,6 +234,7 @@ internal sealed class Child
     private readonly string _needle;
     private readonly LogSink _log;
     private readonly Action<string> _lineSeen;
+    public Action<string> ProtocolOutput;
     private Process _process;
     private long _lastOutputAwake = AwakeClock.Milliseconds;
     private volatile bool _sawOutput;
@@ -304,7 +305,11 @@ internal sealed class Child
         // instead (AIRBRIDGE_PARENT_PID) and unwinds by itself; if it ever hangs,
         // ReclaimLeftovers() on the next start clears it.
         if (Name != "radio") ChildJob.Add(_process);
-        _process.OutputDataReceived += (sender, line) => OnLine(line.Data);
+        _process.OutputDataReceived += (sender, line) =>
+        {
+            if (ProtocolOutput == null) OnLine(line.Data);
+            else ProtocolOutput(line.Data);
+        };
         _process.ErrorDataReceived += (sender, line) => OnLine(line.Data);
         _process.BeginOutputReadLine();
         _process.BeginErrorReadLine();
@@ -326,9 +331,7 @@ internal sealed class Child
     }
 
     /// <summary>
-    /// Send one JSON command line to the child's stdin. The Python receiver reads
-    /// {"do": "set", "name": ...} from there, which renames it without touching
-    /// the radio. Other children simply never read stdin.
+    /// Send one ASCII decision or maintenance command to the receiver.
     /// </summary>
     public bool SendLine(string line)
     {
@@ -408,6 +411,79 @@ internal sealed class Child
         }
         catch (System.ComponentModel.Win32Exception)
         {
+        }
+    }
+}
+
+// One instance per receiver. Old pipe callbacks can never reset the state
+// of a replacement process. The receiver reports absolute counts in order.
+internal sealed class ReceiveActivity
+{
+    private readonly object _gate = new object();
+    private int _active;
+    private bool _stalled;
+    private volatile bool _discoveryDegraded;
+    private DateTime _last, _ended;
+
+    public bool Busy { get { lock (_gate) return _active > 0; } }
+    public bool DiscoveryDegraded { get { return _discoveryDegraded; } }
+
+    public void Touch(DateTime now)
+    {
+        lock (_gate) if (now > _last) _last = now;
+    }
+
+    public bool Read(string line, DateTime now)
+    {
+        if (line == null)
+        {
+            lock (_gate)
+            {
+                _active = 0;
+                _stalled = false;
+                _discoveryDegraded = false;
+                _ended = DateTime.MinValue;
+            }
+            return false; // EOF also closes any pending approval dialog.
+        }
+        var message = SendEngine.Parse(line);
+        if (message == null) return false;
+        string kind = SendText.Text(message, "event");
+        object value;
+        if (kind == "mdns")
+        {
+            if (message.TryGetValue("degraded", out value) && value is bool)
+                _discoveryDegraded = (bool)value;
+            return true;
+        }
+        if (kind != "uploads") return false;
+        if (!message.TryGetValue("active", out value) || !(value is int) || (int)value < 0) return true;
+        lock (_gate)
+        {
+            if (_active > 0 && (int)value == 0) _ended = now;
+            _active = (int)value;
+            if (message.TryGetValue("stalled", out value) && object.Equals(value, true)) _stalled = true;
+            if (now > _last) _last = now;
+        }
+        return true;
+    }
+
+    public bool TakeStalled()
+    {
+        lock (_gate)
+        {
+            bool result = _stalled;
+            _stalled = false;
+            return result;
+        }
+    }
+
+    public double QuietSeconds(DateTime ready, DateTime now)
+    {
+        lock (_gate)
+        {
+            if (_active > 0 || ready == DateTime.MinValue || _ended <= ready) return -1;
+            return (now - _last).TotalSeconds;
         }
     }
 }
@@ -548,10 +624,8 @@ internal sealed class Supervisor
         return false;
     }
 
-    /* Q65/Q66: point received files at another folder. The old live-stdin path
-     * never worked (receiver.py has no command loop), so the receiver is
-     * restarted with the new --outdir; the radio keeps running. An empty value
-     * restores the default. The caller restarts the file watcher.
+    /* Q65/Q66: change the folder by restarting only the receiver with a new
+     * --outdir. An empty value restores the default.
      * Returns false only when nothing was changed. Once the folder is saved it
      * returns true; a failed receiver restart is then reported in `error` as a
      * warning, because the new folder is already in effect for the next start. */
@@ -568,9 +642,13 @@ internal sealed class Supervisor
         try
         {
             TryCreateDirectory(target);
-            string probe = Path.Combine(target, ".dropbridge-write-test");
-            File.WriteAllText(probe, "ok");
-            File.Delete(probe);
+            // Never truncate a user's file, even if another writer wins the race.
+            string probe = Path.Combine(target, Path.GetRandomFileName());
+            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 4096, FileOptions.DeleteOnClose))
+            {
+                stream.WriteByte(1);
+            }
         }
         catch (Exception problem)
         {
@@ -792,7 +870,7 @@ internal sealed class Supervisor
     private string NetdPath() { return Path.Combine(_backend, "awdl_netd.exe"); }
     private string AwdldPath() { return Path.Combine(_backend, "awdld.exe"); }
     private string PythonPath() { return Path.Combine(_backend, "python", "python.exe"); }
-    private string ReceiverPath() { return Path.Combine(_backend, "airdrop", "receiver.py"); }
+    private string ReceiverPath() { return Path.Combine(_backend, "airdrop", "receiving.py"); }
     private string AddressFile() { return Path.Combine(_data, "awdl_netd.addr"); }
 
     public List<string> Validate()
@@ -801,7 +879,10 @@ internal sealed class Supervisor
         foreach (string path in new[]
                  {
                      RadioPath(), BridgePath(), NetdPath(), AwdldPath(),
-                     ReceiverPath(), SendScriptPath(), PythonPath(),
+                     ReceiverPath(), Path.Combine(_backend, "airdrop", "receiver.py"),
+                     Path.Combine(_backend, "python", "Lib", "site-packages", "OpenSSL", "SSL.py"),
+                     Path.Combine(_backend, "python", "Lib", "site-packages", "typing_extensions.py"),
+                     SendScriptPath(), PythonPath(),
                  })
         {
             if (!File.Exists(path)) missing.Add(path);
@@ -875,51 +956,45 @@ internal sealed class Supervisor
 
     private string SendScriptPath() { return Path.Combine(_backend, "airdrop", "sending.py"); }
 
+    public event Action<Child, string> ReceiverEvent;
+
+    public bool ForgetTrusted()
+    {
+        foreach (Child child in Snapshot())
+            if (child.Name == "receiver") return child.SendLine("forget");
+        return false;
+    }
+
     private Child NewReceiver()
     {
-        return new Child("receiver", PythonPath(),
+        var activity = new ReceiveActivity();
+        _activity = activity;
+        var child = new Child("receiver", PythonPath(),
             // "--name=value": a name that starts with "-" (e.g. "-PC") would
             // otherwise be read by argparse as an option and stop the receiver.
             "-u " + QuoteArgument(ReceiverPath()) + " --name=" + QuoteArgument(Prefs.DeviceName) +
             " --listen 127.0.0.1" +
             " --mdns-address-file " + QuoteArgument(AddressFile()) +
             " --outdir " + QuoteArgument(ReceivedDirectory) +
-            " --keys " + QuoteArgument(Path.Combine(_data, "keys")) + " --trace",
+            " --keys " + QuoteArgument(Path.Combine(_data, "keys")),
             new Dictionary<string, string> { { "PYTHONUNBUFFERED", "1" } },
-            _root, "receiving as", _log, OnReceiverLine);
-    }
-
-    /* Q51: after a finished upload the phone kept the AWDL link up but stopped
-     * sending us data frames, so it no longer listed this PC. The likely cause is
-     * fixed (awdld never raised its election counter, so Apple devices stopped
-     * following it after ~10 s); a Mac has since taken 14 transfers in a row
-     * without a refresh. Not yet confirmed with an iPhone, so the tray still
-     * gives awdld a fresh address after a transfer, which now takes ~0.5 s. The
-     * receiver's access-log lines say when a transfer ended and whether another
-     * one is under way. */
-    private long _transferEndTicks;
-    private long _transferActivityTicks;
-    private int _uploading;
-
-    public DateTime TransferEndUtc
-    {
-        get { return new DateTime(Interlocked.Read(ref _transferEndTicks), DateTimeKind.Utc); }
-    }
-
-    public DateTime TransferActivityUtc
-    {
-        get { return new DateTime(Interlocked.Read(ref _transferActivityTicks), DateTimeKind.Utc); }
-    }
-
-    /// <summary>An upload body is being received (bounded so a lost end line cannot pin it).</summary>
-    public bool Uploading
-    {
-        get
+            _root, "receiving as", _log, delegate(string line) { OnReceiverLine(activity, line); });
+        // Incoming names may span log lines. Only the dedicated JSON stream
+        // can ask the user for a decision. Replies go to the originating process.
+        child.ProtocolOutput = delegate(string line)
         {
-            return Thread.VolatileRead(ref _uploading) != 0 &&
-                   (DateTime.UtcNow - TransferActivityUtc).TotalMinutes < 10;
-        }
+            if (activity.Read(line, DateTime.UtcNow)) return;
+            Action<Child, string> handler = ReceiverEvent;
+            if (handler != null) handler(child, line);
+        };
+        return child;
     }
+
+    private volatile ReceiveActivity _activity = new ReceiveActivity();
+    public bool Uploading { get { return _activity.Busy; } }
+    public bool DiscoveryDegraded { get { return _activity.DiscoveryDegraded; } }
+    public bool TakeStalled() { return _activity.TakeStalled(); }
+    public double QuietSeconds(DateTime ready) { return _activity.QuietSeconds(ready, DateTime.UtcNow); }
 
     /// <summary>Raised on the receiver's reader thread with the stored file's path.</summary>
     public event Action<string> FileStored;
@@ -941,7 +1016,7 @@ internal sealed class Supervisor
         return name;
     }
 
-    private void OnReceiverLine(string line)
+    private void OnReceiverLine(ReceiveActivity activity, string line)
     {
         string stored = StoredName(line);
         if (stored != null)
@@ -951,42 +1026,13 @@ internal sealed class Supervisor
             if (handler != null && File.Exists(path)) handler(path);
             return;
         }
-        long now = DateTime.UtcNow.Ticks;
-        // Access-log form: 127.0.0.1 "POST /Upload HTTP/1.1" 200 -  (any status ends it)
-        if (line.IndexOf("\"POST /Upload ", StringComparison.Ordinal) >= 0)
-        {
-            if (UploadStalled(line)) Interlocked.Exchange(ref _stalled, 1);
-            Interlocked.Exchange(ref _uploading, 0);
-            Interlocked.Exchange(ref _transferActivityTicks, now);
-            Interlocked.Exchange(ref _transferEndTicks, now);
-            return;
-        }
-        if (line.IndexOf("sender announces", StringComparison.Ordinal) >= 0)
-        {
-            Interlocked.Exchange(ref _uploading, 1);
-            Interlocked.Exchange(ref _transferActivityTicks, now);
-            return;
-        }
         if (line.IndexOf("connection from", StringComparison.Ordinal) >= 0 ||
             line.IndexOf("\"POST /Ask ", StringComparison.Ordinal) >= 0 ||
             line.IndexOf("\"POST /Discover ", StringComparison.Ordinal) >= 0)
         {
-            Interlocked.Exchange(ref _transferActivityTicks, now);
+            activity.Touch(DateTime.UtcNow);
         }
     }
-
-    private int _stalled;
-
-    /// <summary>The data of an upload stopped coming (408), as opposed to one the
-    /// sender ended or this PC refused.</summary>
-    public static bool UploadStalled(string line)
-    {
-        int at = line.IndexOf("\"POST /Upload ", StringComparison.Ordinal);
-        return at >= 0 && line.IndexOf("\" 408 ", at, StringComparison.Ordinal) > 0;
-    }
-
-    /// <summary>Whether an upload stalled since the last call.</summary>
-    public bool TakeStalled() { return Interlocked.Exchange(ref _stalled, 0) != 0; }
 
     public List<string> DeadNames()
     {
@@ -1011,10 +1057,8 @@ internal sealed class Supervisor
     }
 
     /// <summary>
-    /// Rename the receiver. Q66: the shipped entry point is receiver.py, which
-    /// does NOT read the stdin command loop (that one lives in engine.py), so the
-    /// old {"do":"set"} path silently did nothing. The name is stored in settings
-    /// and applied by restarting only the receiver -- the radio keeps running.
+    /// Apply a name change by restarting only the receiver. Its stdin handles
+    /// approval and trust commands, not configuration changes.
     /// </summary>
     public bool RenameReceiver(string name, out string error)
     {
@@ -1976,6 +2020,8 @@ internal sealed class TrayApp : ApplicationContext
     private ToolStripMenuItem _folderItem;
     private ToolStripMenuItem _sendToItem;
     private SendWindow _sendWindow;
+    private ReceiveDialog _incoming;
+    private Child _askingChild;
     private string _beaconLog;
     private readonly Settings _prefs;
 
@@ -1993,6 +2039,17 @@ internal sealed class TrayApp : ApplicationContext
         _folderItem = menu.Folder;
         TrayMenu.SetValue(_folderItem, "接收文件夹", _supervisor.ReceivedDirectory);
         _folderItem.Click += delegate { ChooseReceivedFolder(); };
+        menu.ForgetTrusted.Click += delegate
+        {
+            if (MessageBox.Show("清空后，所有设备下次发送时都需要你确认。", "清空信任设备列表？",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes
+                && !_supervisor.ForgetTrusted())
+                MessageBox.Show("接收端未运行，未能清空列表。", "DropBridge");
+        };
+        _supervisor.ReceiverEvent += delegate(Child child, string line)
+        {
+            Ui(delegate { OnReceiverEvent(child, line); });
+        };
         _nameItem = menu.NameItem;
         TrayMenu.SetValue(_nameItem, "设备名称", _prefs.DeviceName);
         _nameItem.Click += delegate { RenameDevice(); };
@@ -2246,6 +2303,50 @@ internal sealed class TrayApp : ApplicationContext
         });
     }
 
+    private void OnReceiverEvent(Child child, string line)
+    {
+        if (_exiting) return;
+        var message = SendEngine.Parse(line);
+        string kind = message == null ? null : SendText.Text(message, "event");
+        string id = message == null ? null : SendText.Text(message, "id");
+        if (line == null || kind == "closed")
+        {
+            if (_incoming != null && child == _askingChild && (line == null || id == _incoming.RequestId))
+                _incoming.Close();
+            return;
+        }
+        if (kind == "cleared" || kind == "storage_error")
+        {
+            bool ok = kind == "cleared";
+            _icon.ShowBalloonTip(5000, "DropBridge", ok ? "信任设备列表已清空。" : "无法更新信任设备列表，请检查数据目录。",
+                ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            return;
+        }
+        if (kind != "ask" || string.IsNullOrEmpty(id) || child.HasExited) return;
+        if (_incoming != null) { child.SendLine(id + " reject"); return; }
+        try
+        {
+            var dialog = new ReceiveDialog(message);
+            _incoming = dialog;
+            _askingChild = child;
+            dialog.Closed += delegate
+            {
+                _incoming = null;
+                _askingChild = null;
+                child.SendLine(id + " " + dialog.Decision);
+            };
+            dialog.Show();
+            dialog.Activate();
+        }
+        catch (Exception problem)
+        {
+            _incoming = null;
+            _askingChild = null;
+            LogLine("cannot display receive dialog: " + problem.Message);
+            child.SendLine(id + " reject");
+        }
+    }
+
     private bool Sending { get { return _sendWindow != null && _sendWindow.Busy; } }
 
     /* PC -> iPhone/iPad/Mac. The window is made anew each time: its process
@@ -2408,46 +2509,16 @@ internal sealed class TrayApp : ApplicationContext
      * Either way, write "<name>-still.jpg" next to it once. */
     private static readonly string[] StillExtensions = { ".heic", ".heif", ".jpg", ".jpeg", ".png" };
     private static readonly string[] MotionExtensions = { ".mov", ".mp4" };
-    private static readonly HashSet<string> StillCopyTargets =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
     private void MaybeCreateStillCopy(string path, string name)
     {
         if (!_prefs.StillCopy) return;
         string extension = Path.GetExtension(name).ToLowerInvariant();
-        if (name.EndsWith("-still.jpg", StringComparison.OrdinalIgnoreCase)) return;
-
-        bool still = Array.IndexOf(StillExtensions, extension) >= 0;
-        bool motion = Array.IndexOf(MotionExtensions, extension) >= 0;
-        if (!still && !motion) return;
-
+        // @stored follows extraction of the whole archive. Only the still
+        // starts a conversion, so a late MOV notification cannot make a second JPG.
+        bool heic = extension == ".heic" || extension == ".heif";
+        if (!heic && extension != ".png") return;
         string directory = Path.GetDirectoryName(path);
         string stem = Path.GetFileNameWithoutExtension(name);
-        string source = null;
-        if (still)
-        {
-            source = path;
-        }
-        else
-        {
-            // The movie half of a pair: the still may be .HEIC, .JPG or .PNG.
-            for (int attempt = 0; attempt < 10 && source == null; attempt++)
-            {
-                foreach (string candidate in StillExtensions)
-                {
-                    string sibling = Path.Combine(directory, stem + candidate);
-                    if (File.Exists(sibling)) { source = sibling; break; }
-                }
-                if (source == null) Thread.Sleep(300);
-            }
-            if (source == null) return;
-        }
-
-        // Wait briefly for the movie half so a plain still is not mistaken for a
-        // Live Photo; HEIC is worth converting even without one.
-        bool heic = extension == ".heic" || extension == ".heif" ||
-                    source.EndsWith(".heic", StringComparison.OrdinalIgnoreCase) ||
-                    source.EndsWith(".heif", StringComparison.OrdinalIgnoreCase);
         bool live = false;
         for (int attempt = 0; attempt < 10 && !live; attempt++)
         {
@@ -2458,39 +2529,15 @@ internal sealed class TrayApp : ApplicationContext
             if (!live) Thread.Sleep(300);
         }
         if (!live && !heic) return;
-        // A JPEG still already opens in any Windows viewer; a byte-for-byte
-        // -still.jpg would only double the disk use.
-        if (source.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
-            source.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))
+        string target, error;
+        if (StillCopy.TryCreate(path, out target, out error))
         {
-            return;
-        }
-
-        string target = Path.Combine(directory, stem + "-still.jpg");
-        // The still and the movie of one Live Photo each start a worker; only
-        // one may write the target, or the loser's cleanup deletes the winner's.
-        lock (StillCopyTargets)
-        {
-            if (File.Exists(target) || !StillCopyTargets.Add(target)) return;
-        }
-        string error;
-        bool created;
-        try
-        {
-            created = StillCopy.TryCreate(source, target, out error);
-        }
-        finally
-        {
-            lock (StillCopyTargets) StillCopyTargets.Remove(target);
-        }
-        if (created)
-        {
-            LogLine("still copy: " + Path.GetFileName(target) + " from " + Path.GetFileName(source) +
+            LogLine("still copy: " + Path.GetFileName(target) + " from " + name +
                     (live ? " (live photo)" : " (heic)"));
         }
         else
         {
-            LogLine("still copy failed for " + Path.GetFileName(source) + ": " + error);
+            LogLine("still copy failed for " + name + ": " + error);
         }
     }
 
@@ -2756,12 +2803,8 @@ internal sealed class TrayApp : ApplicationContext
             _supervisor.Log("the data of a transfer stopped coming");
         }
         if (!_prefs.RefreshAfterTransfer && !_slowTransfer) return;
-        DateTime ended = _supervisor.TransferEndUtc;
-        if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
-        if (_supervisor.Uploading || Sending) return;
-        DateTime last = _supervisor.TransferActivityUtc;
-        if (last < ended) last = ended;
-        double quiet = (DateTime.UtcNow - last).TotalSeconds;
+        if (Sending || _incoming != null) return;
+        double quiet = _supervisor.QuietSeconds(_chainReadyUtc);
         if (quiet < RefreshQuietSeconds) return;
         bool resetRadio = _slowTransfer && (DateTime.UtcNow - _lastSlowResetUtc).TotalMinutes >= 10;
         _slowTransfer = false;
@@ -2836,6 +2879,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private string RunningText()
     {
+        if (_supervisor.DiscoveryDegraded) return "状态：设备发现异常，正在重试…";
         return "状态：运行中（" + _supervisor.BandText + "）";
     }
 
@@ -3540,6 +3584,7 @@ internal sealed class TrayApp : ApplicationContext
         text.AppendLine("exe: " + Application.ExecutablePath);
         text.AppendLine("root: " + _supervisor.Root);
         text.AppendLine("running: " + _supervisor.Running + "  allAlive: " + _supervisor.AllAlive);
+        text.AppendLine("mDNS proxy degraded: " + _supervisor.DiscoveryDegraded);
         text.AppendLine("os: " + Environment.OSVersion.VersionString);
         text.AppendLine("logs: " + _supervisor.LogDirectory);
         try
@@ -3692,6 +3737,7 @@ internal sealed class TrayApp : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         _icon.Visible = false;
+        if (_incoming != null) _incoming.Close();
         if (_sendWindow != null) _sendWindow.CloseForExit();
         StopBeacon();
         var worker = new Thread(delegate()
@@ -3912,9 +3958,11 @@ internal sealed class Settings
  * else is decoded through WIC (WPF's BitmapDecoder) and re-encoded. */
 internal static class StillCopy
 {
-    public static bool TryCreate(string source, string target, out string error)
+    public static bool TryCreate(string source, out string target, out string error)
     {
+        target = null;
         error = null;
+        string temporary = null;
         try
         {
             if (!File.Exists(source))
@@ -3923,25 +3971,53 @@ internal static class StillCopy
                 return false;
             }
             var decoder = System.Windows.Media.Imaging.BitmapDecoder.Create(
-                new Uri(source), System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                new Uri(source), System.Windows.Media.Imaging.BitmapCreateOptions.IgnoreImageCache,
                 System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
             var frame = decoder.Frames[0];
             var encoder = new System.Windows.Media.Imaging.JpegBitmapEncoder { QualityLevel = 92 };
             encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(frame));
-            using (FileStream stream = File.Create(target)) encoder.Save(stream);
-            return true;
+            string folder = Path.GetDirectoryName(source);
+            string stem = Path.GetFileNameWithoutExtension(source) + "-still";
+            string scratch = Path.Combine(folder, Path.GetRandomFileName());
+            using (var stream = new FileStream(scratch, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                temporary = scratch;
+                encoder.Save(stream);
+            }
+            // File.Move on the same volume publishes the complete file without
+            // overwriting a name claimed by another transfer in the meantime.
+            for (int i = 0; i < 10000; i++)
+            {
+                string suffix = i == 0 ? "" : "-" + i.ToString(CultureInfo.InvariantCulture);
+                string candidate = Path.Combine(folder, stem + suffix + ".jpg");
+                try
+                {
+                    File.Move(temporary, candidate);
+                    temporary = null;
+                    target = candidate;
+                    return true;
+                }
+                catch (IOException collision)
+                {
+                    int code = collision.HResult & 0xffff;
+                    if (code != 80 && code != 183 && !Directory.Exists(candidate)) throw;
+                }
+            }
+            throw new IOException("No free name for " + stem + ".jpg");
         }
         catch (Exception problem)
         {
             error = problem.Message;
-            try
-            {
-                if (File.Exists(target)) File.Delete(target);
-            }
-            catch (Exception)
-            {
-            }
             return false;
+        }
+        finally
+        {
+            if (temporary != null)
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 }
