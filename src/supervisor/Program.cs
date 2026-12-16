@@ -928,6 +928,7 @@ internal sealed class Supervisor
                  {
                      RadioPath(), BridgePath(), NetdPath(), AwdldPath(),
                      ReceiverPath(), Path.Combine(_backend, "airdrop", "receiver.py"),
+                     Path.Combine(_backend, "airdrop", "dropbridge_identity.py"),
                      Path.Combine(_backend, "python", "Lib", "site-packages", "OpenSSL", "SSL.py"),
                      Path.Combine(_backend, "python", "Lib", "site-packages", "typing_extensions.py"),
                      SendScriptPath(), PythonPath(),

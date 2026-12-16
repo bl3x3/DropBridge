@@ -239,6 +239,21 @@ class SendingTest(unittest.TestCase):
         self.wait('peer_gone')
         self.wait('looking', on=False)
 
+    def test_sender_repairs_mismatch_without_rotating_valid_key(self):
+        with tempfile.TemporaryDirectory() as keys:
+            cert, key = map(Path, sending.sending_identity(keys))
+            old = cert.read_bytes()
+            other = Path(sending.sending_identity(Path(keys) / 'other')[1]).read_bytes()
+            key.write_bytes(other)
+            paths = sending.sending_identity(keys)
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(*paths)
+            self.assertEqual(key.read_bytes(), other)
+            self.assertNotEqual(cert.read_bytes(), old)
+            self.assertEqual(next(cert.parent.glob('repair-*/' + cert.name)).read_bytes(), old)
+            saved = cert.read_bytes()
+            sending.sending_identity(keys)
+            self.assertEqual(cert.read_bytes(), saved)
+
     def test_certificate_is_kept_and_renewed(self):
         with tempfile.TemporaryDirectory() as keys:
             certificate, key = sending.sending_identity(keys)

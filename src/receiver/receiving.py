@@ -16,18 +16,21 @@ import time
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from OpenSSL import SSL
 
-import identity
+if not Path(__file__).with_name('dropbridge_identity.py').is_file():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dropbridge_identity
 import mdns
 import receiver
 import transfer
 
 
 def server_context(keys):
-    cert, key = identity.ensure_self_signed(keys)
+    cert, key = dropbridge_identity.ensure_pair(keys)
     ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
     ctx.set_min_proto_version(SSL.TLS1_2_VERSION)
     ctx.use_certificate_file(cert)
     ctx.use_privatekey_file(key)
+    ctx.check_privatekey()
     ctx.check_privatekey()
     # Request a client certificate, including self-signed ones. The handshake
     # proves possession of the key. Only a locally approved key can skip the UI.

@@ -137,6 +137,46 @@ class AnnouncerTest(unittest.TestCase):
         self.assertFalse(worker.is_alive())
 
 
+class IdentityTest(unittest.TestCase):
+    def test_wrong_key_reissues_receiver_certificate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = receiving.dropbridge_identity.ensure_pair
+            cert, key = map(Path, pair(tmp))
+            old = cert.read_bytes()
+            wrong_key = Path(pair(Path(tmp) / 'other')[1]).read_bytes()
+            key.write_bytes(wrong_key)
+            trust = Path(tmp) / 'trusted-devices.json'
+            trust.write_text('{}')
+            receiving.server_context(tmp)
+            self.assertEqual(key.read_bytes(), wrong_key)
+            repaired = cert.read_bytes()
+            self.assertNotEqual(repaired, old)
+            self.assertEqual(next(Path(tmp).glob('repair-*/' + cert.name)).read_bytes(), old)
+            receiving.server_context(tmp)
+            self.assertEqual(cert.read_bytes(), repaired)
+            self.assertEqual(trust.read_text(), '{}')
+            self.assertEqual(len(list(Path(tmp).glob('repair-*'))), 1)
+
+    def test_interrupted_repair_keeps_replacement_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = receiving.dropbridge_identity
+            cert, key = map(Path, local.ensure_pair(tmp))
+            key.write_bytes(b'incomplete')
+            publish = local._publish
+            def interrupt(path, data):
+                if path == cert:
+                    raise OSError('interrupted')
+                publish(path, data)
+            with mock.patch.object(local, '_publish', side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    receiving.server_context(tmp)
+            fresh = key.read_bytes()
+            self.assertNotEqual(fresh, b'incomplete')
+            self.assertEqual(next(Path(tmp).glob('repair-*/' + key.name)).read_bytes(), b'incomplete')
+            receiving.server_context(tmp)
+            self.assertEqual(key.read_bytes(), fresh)
+
+
 class ReceiveTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -257,6 +297,9 @@ class ReceiveTest(unittest.TestCase):
             self.assertFalse(self.events.pauses.get(timeout=2))
             self.assertEqual(self.upload(conn), 200)
             self.assertEqual(self.events.waiting.get(timeout=2), 0)
+            # The HTTP reply can arrive before the handler's finally block.
+            self.assertEqual(self.events.uploads.get(timeout=2)['active'], 1)
+            self.assertEqual(self.events.uploads.get(timeout=2)['active'], 0)
         self.assertEqual(len(self.events.prompts), 1)
         self.events.commands.put('pause restart')
         self.assertTrue(self.events.pauses.get(timeout=2))
