@@ -27,6 +27,8 @@ class Events(io.StringIO):
         super().__init__()
         self.prompts = []
         self.uploads = queue.Queue()
+        self.waiting = queue.Queue()
+        self.pauses = queue.Queue()
         self.discovery = queue.Queue()
         self.commands = queue.Queue()
         self.choice = 'reject'
@@ -36,6 +38,10 @@ class Events(io.StringIO):
             event = json.loads(text)
             if event['event'] == 'uploads':
                 self.uploads.put(event)
+            if event['event'] == 'waiting':
+                self.waiting.put(event['count'])
+            if event['event'] == 'paused':
+                self.pauses.put(event['idle'])
             if event['event'] == 'mdns':
                 self.discovery.put(event['degraded'])
             if event['event'] == 'ask':
@@ -242,6 +248,36 @@ class ReceiveTest(unittest.TestCase):
             finally:
                 ann.stop()
 
+    def test_waiting_for_next_upload(self):
+        conn = self.connect()
+        for choice in ('trust', 'reject'):
+            self.assertEqual(self.ask(conn, choice), 200)
+            self.assertEqual(self.events.waiting.get(timeout=2), 1)
+            self.events.commands.put('pause check')
+            self.assertFalse(self.events.pauses.get(timeout=2))
+            self.assertEqual(self.upload(conn), 200)
+            self.assertEqual(self.events.waiting.get(timeout=2), 0)
+        self.assertEqual(len(self.events.prompts), 1)
+        self.events.commands.put('pause restart')
+        self.assertTrue(self.events.pauses.get(timeout=2))
+        self.assertEqual(self.ask(conn, 'accept'), 503)
+        self.events.commands.put('resume restart')
+        self.assertEqual(self.ask(self.connect(), 'accept'), 200)
+
+    def test_waiting_expiry_and_disconnect(self):
+        conn = self.connect()
+        self.assertEqual(self.ask(conn, 'accept'), 200)
+        self.assertEqual(self.events.waiting.get(timeout=2), 1)
+        self.gate.UPLOAD_WINDOW = 0.25
+        late = self.connect()
+        self.assertEqual(self.ask(late, 'accept'), 200)
+        self.assertEqual(self.events.waiting.get(timeout=2), 2)
+        self.assertEqual(self.events.waiting.get(timeout=2), 1)
+        self.assert_refused(late)
+        conn.close()
+        self.assertEqual(self.events.waiting.get(timeout=2), 0)
+        self.assertFalse(self.gate.waiting)
+
     def test_interrupted_body(self):
         conn = self.connect()
         self.assertEqual(self.ask(conn, 'accept'), 200)
@@ -366,8 +402,9 @@ class ProcessTest(unittest.TestCase):
                     response = conn.getresponse()
                     self.assertEqual(response.status, 200)
                     response.read()
-                    if not first:
-                        self.assertTrue(messages.empty(), 'trusted key prompted after restart')
+                    if first:
+                        self.assertEqual(json.loads(messages.get(timeout=3))['event'], 'closed')
+                    self.assertEqual(json.loads(messages.get(timeout=3)), {'event': 'waiting', 'count': 1})
                 finally:
                     conn.close()
                     proc.terminate()

@@ -118,6 +118,21 @@ class Handler(receiver.Handler):
         super().setup()
         self.server.watcher.peer.key = self.request.fingerprint()
 
+    def handle_ask(self, body):
+        gate = self.server.watcher
+        with gate.condition:
+            if gate.paused:
+                self.reject(503, 'receiver restarting')
+                return
+            gate.asking += 1
+            gate.release(self.accepted)
+            self.accepted = None
+        try:
+            super().handle_ask(body)
+        finally:
+            with gate.condition:
+                gate.asking -= 1
+
     def handle_upload(self):
         # The upstream handler admits an upload only after checking the media
         # type, the slot limit and the decision on this connection. Always
@@ -126,6 +141,8 @@ class Handler(receiver.Handler):
         try:
             super().handle_upload()
         finally:
+            self.server.watcher.release(self.accepted)
+            self.accepted = None
             self.server.watcher.upload_ended(self.upload_status == 408)
 
     def send_response(self, code, message=None):
@@ -133,6 +150,7 @@ class Handler(receiver.Handler):
         super().send_response(code, message)
 
     def finish(self):
+        self.server.watcher.release(self.accepted)
         try:
             super().finish()
         finally:
@@ -174,6 +192,8 @@ def preview(ask):
 
 
 class Approval(receiver.Reporter):
+    UPLOAD_WINDOW = 30
+
     def __init__(self, keys, output, timeout=45):
         self.path = Path(keys) / 'trusted-devices.json'
         self.output = output
@@ -183,6 +203,21 @@ class Approval(receiver.Reporter):
         self.pending = None
         self.closed = False
         self.uploads = set()
+        self.waiting = {}
+        self.asking = 0
+        self.paused = None
+
+    def release(self, token):
+        with self.condition:
+            if self.waiting.pop(token, None) is not None:
+                self._emit('waiting', count=len(self.waiting))
+
+    def expire(self):
+        with self.condition:
+            now = time.monotonic()
+            for token, until in list(self.waiting.items()):
+                if now >= until:
+                    self.release(token)
 
     def _emit(self, event, **info):
         print(json.dumps(dict(event=event, **info), ensure_ascii=True), file=self.output, flush=True)
@@ -211,7 +246,17 @@ class Approval(receiver.Reporter):
             for line in stream:
                 with self.condition:
                     parts = line.strip().split()
-                    if parts == ['forget']:
+                    if len(parts) == 2 and parts[0] == 'pause':
+                        # Serialize the final idle check with admission. A new
+                        # Ask may have arrived since the tray checked its clock.
+                        idle = not (self.asking or self.waiting or self.uploads or self.paused)
+                        if idle:
+                            self.paused = parts[1]
+                        self._emit('paused', id=parts[1], idle=idle)
+                    elif len(parts) == 2 and parts[0] == 'resume':
+                        if self.paused == parts[1]:
+                            self.paused = None
+                    elif parts == ['forget']:
                         try:
                             self.path.unlink(missing_ok=True)
                             self._emit('cleared')
@@ -258,20 +303,24 @@ class Approval(receiver.Reporter):
                 finally:
                     old, self.pending = self.pending, None
                     self._emit('closed', id=old)
-        # receiver.Handler consumes this once, on this same TLS connection.
-        return time.monotonic() + 30 if ask.get('Files') else 0
+            if not ask.get('Files'):
+                return 0  # Links finish in /Ask.
+            token = object()
+            self.waiting[token] = time.monotonic() + self.UPLOAD_WINDOW
+            self._emit('waiting', count=len(self.waiting))
+            return token
 
     def upload_started(self, accepted, tid, total):
-        if not accepted or time.monotonic() >= accepted:
-            return None
-        # TransferID comes from the sender and may repeat. Each admitted
-        # request gets an independent token on its own handler thread.
-        token = object()
         with self.condition:
-            self.peer.upload = token
-            self.uploads.add(token)
+            if accepted not in self.waiting or time.monotonic() >= self.waiting[accepted]:
+                self.release(accepted)
+                return None
+            # Publish active first so the tray never sees a gap at handoff.
+            self.peer.upload = accepted
+            self.uploads.add(accepted)
             self._emit('uploads', active=len(self.uploads))
-        return token
+            self.release(accepted)
+            return accepted
 
     def upload_ended(self, stalled):
         token = getattr(self.peer, 'upload', None)
@@ -381,11 +430,16 @@ class Announcer:
                 self.failures = 0
 
 
-def listen(settings, gate):
+def listen(settings, gate, announcer=None):
     context = server_context(settings.keys)
     server = receiver.bind_receiver(settings.port, settings, gate, proxy=True)
     server.context = context
     server.RequestHandlerClass = Handler
+    def maintain():
+        gate.expire()
+        if announcer:
+            announcer.start()
+    server.service_actions = maintain
     return server
 
 
@@ -399,9 +453,8 @@ def main():
     announcer = Announcer(
         mdns.Service(receiver.SERVICE_TYPE, service, f'{service}.local', address,
                      settings.port, f'flags={settings.flags}'), settings.mdns_proxy_port, gate)
-    with listen(settings, gate) as server:
+    with listen(settings, gate, announcer) as server:
         threading.Thread(target=gate.commands, args=(sys.stdin,), daemon=True).start()
-        server.service_actions = announcer.start
         announcer.start()
         logging.info('receiving as %s (approval enabled)', settings.name)
         try:

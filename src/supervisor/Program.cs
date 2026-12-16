@@ -236,6 +236,7 @@ internal sealed class Child
     private readonly Action<string> _lineSeen;
     public Action<string> ProtocolOutput;
     private Process _process;
+    private readonly object _inputLock = new object();
     private long _lastOutputAwake = AwakeClock.Milliseconds;
     private volatile bool _sawOutput;
 
@@ -338,8 +339,11 @@ internal sealed class Child
         try
         {
             if (_process == null || _process.HasExited) return false;
-            _process.StandardInput.WriteLine(line);
-            _process.StandardInput.Flush();
+            lock (_inputLock)
+            {
+                _process.StandardInput.WriteLine(line);
+                _process.StandardInput.Flush();
+            }
             return true;
         }
         catch (Exception)
@@ -420,17 +424,43 @@ internal sealed class Child
 internal sealed class ReceiveActivity
 {
     private readonly object _gate = new object();
-    private int _active;
+    private int _active, _waiting;
+    private string _pauseId;
+    private bool _paused;
     private bool _stalled;
     private volatile bool _discoveryDegraded;
     private DateTime _last, _ended;
 
     public bool Busy { get { lock (_gate) return _active > 0; } }
+    public bool Protected { get { lock (_gate) return _active > 0 || _waiting > 0; } }
     public bool DiscoveryDegraded { get { return _discoveryDegraded; } }
 
     public void Touch(DateTime now)
     {
         lock (_gate) if (now > _last) _last = now;
+    }
+
+    // Called only on a worker. The receiver checks for new requests and
+    // closes admission under the same lock before acknowledging a restart.
+    public Action Pause(Func<string, bool> send)
+    {
+        string id = Guid.NewGuid().ToString("N");
+        lock (_gate)
+        {
+            if (Protected || _pauseId != null) return null;
+            _pauseId = id;
+            _paused = false;
+        }
+        bool sent = send("pause " + id);
+        Action resume = delegate { send("resume " + id); };
+        lock (_gate)
+        {
+            if (sent && _pauseId == id) Monitor.Wait(_gate, 2000);
+            _pauseId = null;
+            if (_paused && !Protected) return resume;
+        }
+        if (sent) resume(); // Also undo an acknowledgement that arrived late.
+        return null;
     }
 
     public bool Read(string line, DateTime now)
@@ -439,10 +469,13 @@ internal sealed class ReceiveActivity
         {
             lock (_gate)
             {
-                _active = 0;
+                _active = _waiting = 0;
+                _pauseId = null;
+                _paused = false;
+                Monitor.PulseAll(_gate);
                 _stalled = false;
                 _discoveryDegraded = false;
-                _ended = DateTime.MinValue;
+                _last = _ended = DateTime.MinValue;
             }
             return false; // EOF also closes any pending approval dialog.
         }
@@ -450,6 +483,29 @@ internal sealed class ReceiveActivity
         if (message == null) return false;
         string kind = SendText.Text(message, "event");
         object value;
+        if (kind == "paused")
+        {
+            lock (_gate)
+            {
+                if (_pauseId != null && SendText.Text(message, "id") == _pauseId)
+                {
+                    _paused = message.TryGetValue("idle", out value) && object.Equals(value, true);
+                    _pauseId = null;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+            return true;
+        }
+        if (kind == "waiting")
+        {
+            lock (_gate)
+            {
+                if (message.TryGetValue("count", out value) && value is int && (int)value >= 0)
+                    _waiting = (int)value;
+                if (now > _last) _last = now;
+            }
+            return true;
+        }
         if (kind == "mdns")
         {
             if (message.TryGetValue("degraded", out value) && value is bool)
@@ -482,7 +538,7 @@ internal sealed class ReceiveActivity
     {
         lock (_gate)
         {
-            if (_active > 0 || ready == DateTime.MinValue || _ended <= ready) return -1;
+            if (Protected || ready == DateTime.MinValue || _ended <= ready) return -1;
             return (now - _last).TotalSeconds;
         }
     }
@@ -991,6 +1047,14 @@ internal sealed class Supervisor
     }
 
     private volatile ReceiveActivity _activity = new ReceiveActivity();
+    public Action PauseReceiver()
+    {
+        foreach (Child child in Snapshot())
+            if (child.Name == "receiver" && !child.HasExited)
+                return _activity.Pause(child.SendLine);
+        return delegate { };
+    }
+    public bool ReceiveProtected { get { return _activity.Protected; } }
     public bool Uploading { get { return _activity.Busy; } }
     public bool DiscoveryDegraded { get { return _activity.DiscoveryDegraded; } }
     public bool TakeStalled() { return _activity.TakeStalled(); }
@@ -2142,7 +2206,7 @@ internal sealed class TrayApp : ApplicationContext
             CheckBeacon();
             CheckRefreshAfterTransfer();
             CheckCard();
-            if (_supervisor.Uploading || Sending) KeepAwake();
+            if (_supervisor.ReceiveProtected || Sending) KeepAwake();
         };
         _watchdog.Start();
 
@@ -2814,22 +2878,22 @@ internal sealed class TrayApp : ApplicationContext
             // A wide channel needs more signal and is more often in use by others.
             _supervisor.Log("transfer finished at a low link rate; restarting the radio" +
                             (_supervisor.NarrowBand() ? " at " + _supervisor.Width + " MHz" : ""));
-            RequestStart(false, true);
+            RequestStart(false, true, true);
             return;
         }
         if (!_supervisor.NobodyUsesTheLink && quiet < RefreshAnywaySeconds) return;
-        RequestLinkRefresh("transfer finished", false);
+        RequestLinkRefresh("transfer finished", false, true);
     }
 
     /* Replace everything but the radio (Supervisor.RestartLink, ~0.5 s). Falls
      * back to the full restart when the radio is gone or the link does not come
      * back. `announce` tells the user, who then asked for it. */
-    private void RequestLinkRefresh(string reason, bool announce)
+    private void RequestLinkRefresh(string reason, bool announce, bool afterTransfer = false)
     {
         if (_exiting) return;
         if (!_supervisor.RadioAlive)
         {
-            RequestStart(false, !announce);
+            RequestStart(false, !announce, afterTransfer);
             return;
         }
         if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0) return;
@@ -2842,7 +2906,15 @@ internal sealed class TrayApp : ApplicationContext
             Stopwatch took = Stopwatch.StartNew();
             try
             {
-                lock (_startGate) refreshed = _supervisor.RestartLink(out error);
+                lock (_startGate)
+                {
+                    if (afterTransfer && _supervisor.PauseReceiver() == null)
+                    {
+                        Ui(delegate { _status.Text = RunningText(); });
+                        return;
+                    }
+                    refreshed = _supervisor.RestartLink(out error);
+                }
             }
             catch (Exception problem)
             {
@@ -3161,7 +3233,7 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     // `quiet`: no balloon when it works, and none for the first failures.
-    private void RequestStart(bool automatic, bool quiet)
+    private void RequestStart(bool automatic, bool quiet, bool afterTransfer = false)
     {
         if (_exiting) return;
         if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0)
@@ -3201,6 +3273,11 @@ internal sealed class TrayApp : ApplicationContext
                 if (_exiting) return;
                 lock (_startGate)
                 {
+                    if (afterTransfer && _supervisor.PauseReceiver() == null)
+                    {
+                        Ui(delegate { _status.Text = RunningText(); });
+                        return;
+                    }
                     attempted = true;
                     _supervisor.StopAll();
                     started = _supervisor.StartAll(180, out error);
