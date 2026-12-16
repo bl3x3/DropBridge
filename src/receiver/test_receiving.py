@@ -267,6 +267,27 @@ class ReceiveTest(unittest.TestCase):
         self.assertEqual(self.ask(self.connect(), 'reject'), 401)
         self.assertFalse(self.gate.path.exists())
 
+    def test_resumed_session(self):
+        # A sender may continue its last TLS session on a new connection. That
+        # must work, and it is still the same device.
+        ask = plistlib.dumps(sender.ask_body('同名设备', self.files, 'T'))
+        head = f'POST /Ask HTTP/1.1\r\nHost: pc\r\nContent-Length: {len(ask)}\r\n\r\n'
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            with self.subTest(version.name):
+                ctx = sender.client_context(str(self.root / version.name))
+                ctx.minimum_version = ctx.maximum_version = version
+                prompts, session = len(self.events.prompts), None
+                for resumed in (False, True):
+                    # The first connection is trusted; a second prompt would refuse.
+                    self.events.choice = 'reject' if resumed else 'trust'
+                    raw = socket.create_connection(self.server.server_address, timeout=4)
+                    with ctx.wrap_socket(raw, session=session) as conn:
+                        conn.sendall(head.encode() + ask)
+                        self.assertIn(b' 200 ', conn.recv(4096))
+                        self.assertEqual(conn.session_reused, resumed)
+                        session = conn.session
+                self.assertEqual(len(self.events.prompts), prompts + 1)
+
     def test_no_certificate(self):
         self.assertEqual(self.ask(self.connect(None), 'trust'), 200)
         self.assertFalse(self.events.prompts[0]['canTrust'])

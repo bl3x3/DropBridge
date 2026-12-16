@@ -33,6 +33,9 @@ def server_context(keys):
     # proves possession of the key. Only a locally approved key can skip the UI.
     ctx.set_verify(SSL.VERIFY_PEER, lambda *_: True)
     ctx.set_options(SSL.OP_NO_RENEGOTIATION)
+    # Without an id, OpenSSL refuses every sender that continues an earlier
+    # session, because a client certificate is asked for.
+    ctx.set_session_id(b'DropBridge')
     return ctx
 
 
