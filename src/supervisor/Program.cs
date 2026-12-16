@@ -234,6 +234,7 @@ internal sealed class Child
     private readonly string _needle;
     private readonly LogSink _log;
     private readonly Action<string> _lineSeen;
+    public Action<string> ProtocolOutput;
     private Process _process;
     private long _lastOutputAwake = AwakeClock.Milliseconds;
     private volatile bool _sawOutput;
@@ -304,7 +305,11 @@ internal sealed class Child
         // instead (AIRBRIDGE_PARENT_PID) and unwinds by itself; if it ever hangs,
         // ReclaimLeftovers() on the next start clears it.
         if (Name != "radio") ChildJob.Add(_process);
-        _process.OutputDataReceived += (sender, line) => OnLine(line.Data);
+        _process.OutputDataReceived += (sender, line) =>
+        {
+            if (ProtocolOutput == null) OnLine(line.Data);
+            else ProtocolOutput(line.Data);
+        };
         _process.ErrorDataReceived += (sender, line) => OnLine(line.Data);
         _process.BeginOutputReadLine();
         _process.BeginErrorReadLine();
@@ -326,9 +331,7 @@ internal sealed class Child
     }
 
     /// <summary>
-    /// Send one JSON command line to the child's stdin. The Python receiver reads
-    /// {"do": "set", "name": ...} from there, which renames it without touching
-    /// the radio. Other children simply never read stdin.
+    /// Send one ASCII decision or maintenance command to the receiver.
     /// </summary>
     public bool SendLine(string line)
     {
@@ -548,10 +551,8 @@ internal sealed class Supervisor
         return false;
     }
 
-    /* Q65/Q66: point received files at another folder. The old live-stdin path
-     * never worked (receiver.py has no command loop), so the receiver is
-     * restarted with the new --outdir; the radio keeps running. An empty value
-     * restores the default. The caller restarts the file watcher.
+    /* Q65/Q66: change the folder by restarting only the receiver with a new
+     * --outdir. An empty value restores the default.
      * Returns false only when nothing was changed. Once the folder is saved it
      * returns true; a failed receiver restart is then reported in `error` as a
      * warning, because the new folder is already in effect for the next start. */
@@ -796,7 +797,7 @@ internal sealed class Supervisor
     private string NetdPath() { return Path.Combine(_backend, "awdl_netd.exe"); }
     private string AwdldPath() { return Path.Combine(_backend, "awdld.exe"); }
     private string PythonPath() { return Path.Combine(_backend, "python", "python.exe"); }
-    private string ReceiverPath() { return Path.Combine(_backend, "airdrop", "receiver.py"); }
+    private string ReceiverPath() { return Path.Combine(_backend, "airdrop", "receiving.py"); }
     private string AddressFile() { return Path.Combine(_data, "awdl_netd.addr"); }
 
     public List<string> Validate()
@@ -805,7 +806,10 @@ internal sealed class Supervisor
         foreach (string path in new[]
                  {
                      RadioPath(), BridgePath(), NetdPath(), AwdldPath(),
-                     ReceiverPath(), SendScriptPath(), PythonPath(),
+                     ReceiverPath(), Path.Combine(_backend, "airdrop", "receiver.py"),
+                     Path.Combine(_backend, "python", "Lib", "site-packages", "OpenSSL", "SSL.py"),
+                     Path.Combine(_backend, "python", "Lib", "site-packages", "typing_extensions.py"),
+                     SendScriptPath(), PythonPath(),
                  })
         {
             if (!File.Exists(path)) missing.Add(path);
@@ -879,18 +883,35 @@ internal sealed class Supervisor
 
     private string SendScriptPath() { return Path.Combine(_backend, "airdrop", "sending.py"); }
 
+    public event Action<Child, string> ReceiverEvent;
+
+    public bool ForgetTrusted()
+    {
+        foreach (Child child in Snapshot())
+            if (child.Name == "receiver") return child.SendLine("forget");
+        return false;
+    }
+
     private Child NewReceiver()
     {
-        return new Child("receiver", PythonPath(),
+        var child = new Child("receiver", PythonPath(),
             // "--name=value": a name that starts with "-" (e.g. "-PC") would
             // otherwise be read by argparse as an option and stop the receiver.
             "-u " + QuoteArgument(ReceiverPath()) + " --name=" + QuoteArgument(Prefs.DeviceName) +
             " --listen 127.0.0.1" +
             " --mdns-address-file " + QuoteArgument(AddressFile()) +
             " --outdir " + QuoteArgument(ReceivedDirectory) +
-            " --keys " + QuoteArgument(Path.Combine(_data, "keys")) + " --trace",
+            " --keys " + QuoteArgument(Path.Combine(_data, "keys")),
             new Dictionary<string, string> { { "PYTHONUNBUFFERED", "1" } },
             _root, "receiving as", _log, OnReceiverLine);
+        // Incoming names may span log lines. Only the dedicated JSON stream
+        // can ask the user for a decision. Replies go to the originating process.
+        child.ProtocolOutput = delegate(string line)
+        {
+            Action<Child, string> handler = ReceiverEvent;
+            if (handler != null) handler(child, line);
+        };
+        return child;
     }
 
     /* Q51: after a finished upload the phone kept the AWDL link up but stopped
@@ -1015,10 +1036,8 @@ internal sealed class Supervisor
     }
 
     /// <summary>
-    /// Rename the receiver. Q66: the shipped entry point is receiver.py, which
-    /// does NOT read the stdin command loop (that one lives in engine.py), so the
-    /// old {"do":"set"} path silently did nothing. The name is stored in settings
-    /// and applied by restarting only the receiver -- the radio keeps running.
+    /// Apply a name change by restarting only the receiver. Its stdin handles
+    /// approval and trust commands, not configuration changes.
     /// </summary>
     public bool RenameReceiver(string name, out string error)
     {
@@ -1980,6 +1999,8 @@ internal sealed class TrayApp : ApplicationContext
     private ToolStripMenuItem _folderItem;
     private ToolStripMenuItem _sendToItem;
     private SendWindow _sendWindow;
+    private ReceiveDialog _incoming;
+    private Child _askingChild;
     private string _beaconLog;
     private readonly Settings _prefs;
 
@@ -1997,6 +2018,17 @@ internal sealed class TrayApp : ApplicationContext
         _folderItem = menu.Folder;
         TrayMenu.SetValue(_folderItem, "接收文件夹", _supervisor.ReceivedDirectory);
         _folderItem.Click += delegate { ChooseReceivedFolder(); };
+        menu.ForgetTrusted.Click += delegate
+        {
+            if (MessageBox.Show("清空后，所有设备下次发送时都需要你确认。", "清空信任设备列表？",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes
+                && !_supervisor.ForgetTrusted())
+                MessageBox.Show("接收端未运行，未能清空列表。", "DropBridge");
+        };
+        _supervisor.ReceiverEvent += delegate(Child child, string line)
+        {
+            Ui(delegate { OnReceiverEvent(child, line); });
+        };
         _nameItem = menu.NameItem;
         TrayMenu.SetValue(_nameItem, "设备名称", _prefs.DeviceName);
         _nameItem.Click += delegate { RenameDevice(); };
@@ -2248,6 +2280,50 @@ internal sealed class TrayApp : ApplicationContext
             _icon.ShowBalloonTip(3000, _icon.Text,
                 "收到照片：" + name + " (" + SizeText(bytes) + ")", ToolTipIcon.Info);
         });
+    }
+
+    private void OnReceiverEvent(Child child, string line)
+    {
+        if (_exiting) return;
+        var message = SendEngine.Parse(line);
+        string kind = message == null ? null : SendText.Text(message, "event");
+        string id = message == null ? null : SendText.Text(message, "id");
+        if (line == null || kind == "closed")
+        {
+            if (_incoming != null && child == _askingChild && (line == null || id == _incoming.RequestId))
+                _incoming.Close();
+            return;
+        }
+        if (kind == "cleared" || kind == "storage_error")
+        {
+            bool ok = kind == "cleared";
+            _icon.ShowBalloonTip(5000, "DropBridge", ok ? "信任设备列表已清空。" : "无法更新信任设备列表，请检查数据目录。",
+                ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            return;
+        }
+        if (kind != "ask" || string.IsNullOrEmpty(id) || child.HasExited) return;
+        if (_incoming != null) { child.SendLine(id + " reject"); return; }
+        try
+        {
+            var dialog = new ReceiveDialog(message);
+            _incoming = dialog;
+            _askingChild = child;
+            dialog.Closed += delegate
+            {
+                _incoming = null;
+                _askingChild = null;
+                child.SendLine(id + " " + dialog.Decision);
+            };
+            dialog.Show();
+            dialog.Activate();
+        }
+        catch (Exception problem)
+        {
+            _incoming = null;
+            _askingChild = null;
+            LogLine("cannot display receive dialog: " + problem.Message);
+            child.SendLine(id + " reject");
+        }
     }
 
     private bool Sending { get { return _sendWindow != null && _sendWindow.Busy; } }
@@ -2708,7 +2784,7 @@ internal sealed class TrayApp : ApplicationContext
         if (!_prefs.RefreshAfterTransfer && !_slowTransfer) return;
         DateTime ended = _supervisor.TransferEndUtc;
         if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
-        if (_supervisor.Uploading || Sending) return;
+        if (_supervisor.Uploading || Sending || _incoming != null) return;
         DateTime last = _supervisor.TransferActivityUtc;
         if (last < ended) last = ended;
         double quiet = (DateTime.UtcNow - last).TotalSeconds;
@@ -3642,6 +3718,7 @@ internal sealed class TrayApp : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         _icon.Visible = false;
+        if (_incoming != null) _incoming.Close();
         if (_sendWindow != null) _sendWindow.CloseForExit();
         StopBeacon();
         var worker = new Thread(delegate()

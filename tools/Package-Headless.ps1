@@ -32,6 +32,8 @@ foreach ($p in @($radio, $bridge, $netd, $awdld, $libusb)) { Need $p 'build the 
 Need $supervisor 'run tools\Build-Supervisor.ps1 first'
 Need $python 'prepare build\python-embed (embeddable Python + cryptography) first'
 Need (Join-Path $airdrop 'receiver.py') 'upstream/winawdl is missing'
+Need (Join-Path $python 'Lib\site-packages\OpenSSL\SSL.py') 'install pyOpenSSL in python-embed'
+Need (Join-Path $python 'Lib\site-packages\typing_extensions.py') 'install typing_extensions in python-embed'
 
 $stageFull = [IO.Path]::GetFullPath($stage)
 $distFull = [IO.Path]::GetFullPath($dist).TrimEnd('\') + '\'
@@ -69,6 +71,7 @@ if (Test-Path $pth) {
 Copy-Item (Join-Path $airdrop '*.py') (Join-Path $stage 'backend\airdrop') -Force
 # The tray's send window runs this one; it uses the modules beside it.
 Copy-Item (Join-Path $root 'src\sender\sending.py') (Join-Path $stage 'backend\airdrop') -Force
+Copy-Item (Join-Path $root 'src\receiver\receiving.py') (Join-Path $stage 'backend\airdrop') -Force
 
 # Same extras as Package-Distributable.ps1. The self-extractor passes
 # --root app\<build>, so the tray looks for <root>\backend\beacon.ps1 and

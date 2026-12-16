@@ -132,5 +132,13 @@ error MSB8066: CMakeLists.txt 的自定义生成已退出，代码为 1
 | Python | `build\python-embed` | 官方 Python 3.12.10 embeddable x64 |
 | Python 包 | 装进 `build\python-embed` | cryptography 50.0.2、cffi 2.1.1、pycparser 3.12 |
 
+Q85 起，托盘用 `receiving.py` 接收。已有上述依赖时，再向内嵌环境加入两项纯 Python 依赖，保留 dist-info 中的许可证文本。
+
+```powershell
+python -m pip install --target build\python-embed\Lib\site-packages --only-binary=:all: --no-deps pyOpenSSL==26.5.1 typing_extensions==4.16.0
+```
+
+在已打补丁的 WinAWDL 副本和安装了这些依赖的开发 Python 上，运行 `python -m unittest src/receiver/test_receiving.py src/sender/test_received_names.py`。两项测试都不需要网卡。日常接收使用托盘程序，诊断用 `Start-Chain.ps1 -Run` 仍直接调用上游接收器，无托盘确认。
+
 - 更早的文档写过 lwIP 2.2.2，但它从未锁定，Q50 时远程也没有 `STABLE-2_2_2_RELEASE` 标签；Q50 的构建因此不是历史测试包的逐字节重建。
 - 这几项没有写进 `sources.lock.json`：`tools/check_project.py` 要求该文件恰好 5 项，并且每项都要在 `upstream/<name>` 下有已恢复的副本。

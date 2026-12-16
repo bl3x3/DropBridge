@@ -13,6 +13,7 @@ internal sealed class TrayMenu : ContextMenuStrip
     internal readonly ToolStripMenuItem Preferences = new ToolStripMenuItem("设置");
     internal readonly ToolStripMenuItem NameItem = new ToolStripMenuItem("设备名称…");
     internal readonly ToolStripMenuItem Folder = new ToolStripMenuItem("接收文件夹…");
+    internal readonly ToolStripMenuItem ForgetTrusted = new ToolStripMenuItem("清空信任设备列表…");
     internal readonly ToolStripMenuItem Startup = new ToolStripMenuItem("开机自启");
     internal readonly ToolStripMenuItem SendTo = new ToolStripMenuItem("添加到右键「发送到」菜单");
     internal readonly ToolStripMenuItem Beacon = new ToolStripMenuItem("通过蓝牙辅助发现");
@@ -51,6 +52,7 @@ internal sealed class TrayMenu : ContextMenuStrip
         ToolStripItemCollection prefs = Preferences.DropDownItems;
         prefs.Add(NameItem);
         prefs.Add(Folder);
+        prefs.Add(ForgetTrusted);
         prefs.Add(new ToolStripSeparator());
         prefs.Add(Startup);
         if (allowSend) prefs.Add(SendTo);

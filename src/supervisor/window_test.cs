@@ -60,6 +60,7 @@ internal static class WindowTest
             if (args.Length > 0) _output = Directory.CreateDirectory(args[0]).FullName;
             SendView();
             NameView();
+            ReceiveView();
             MenuView();
             if (Array.IndexOf(args, "--host") >= 0) HostView();
             return 0;
@@ -69,6 +70,31 @@ internal static class WindowTest
             Console.Error.WriteLine(ex);
             return 1;
         }
+    }
+
+    private static void ReceiveView()
+    {
+        var ask = SendEngine.Parse("{\"id\":\"abc\",\"sender\":\"小林的 iPhone\",\"model\":\"iPhone18,1\"," +
+            "\"summary\":\"2 个文件 · 4.25 MB\",\"names\":[\"海边.HEIC\",\"海边.MOV\"],\"canTrust\":true}");
+        foreach (string choice in new[] { "reject", "accept", "trust", "close", "anonymous" })
+        {
+            ask["canTrust"] = choice != "anonymous";
+            var dialog = new ReceiveDialog(ask);
+            var box = (CheckBox)dialog.View.FindName("Trust");
+            Require(box.IsChecked == false && box.IsEnabled == (choice != "anonymous"), "trust defaults");
+            Require(((StackPanel)dialog.View.FindName("Names")).Children.Count == 2, "file list");
+            if (choice == "reject" || choice == "anonymous")
+            {
+                dialog.ApplyTheme(choice == "anonymous");
+                Render(dialog, "receive-" + choice, 1.5);
+            }
+            box.IsChecked = choice != "accept";
+            Click((Button)dialog.View.FindName(choice == "close" ? "CloseWindow" :
+                choice == "reject" ? "Reject" : "Accept"));
+            string expected = choice == "anonymous" ? "accept" : choice == "close" ? "reject" : choice;
+            Require(dialog.Decision == expected && dialog.RequestId == "abc", "decision " + choice);
+        }
+        Console.WriteLine("PASS: receive dialog, default deny, optional trust, anonymous sender");
     }
 
     private static void NameView()

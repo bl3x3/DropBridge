@@ -1,0 +1,279 @@
+"""DropBridge proxy receiver. stdout carries only tray events, stderr carries logs."""
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import select
+import sys
+import tempfile
+import threading
+import time
+
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from OpenSSL import SSL
+
+import identity
+import mdns
+import receiver
+import transfer
+
+
+def server_context(keys):
+    cert, key = identity.ensure_self_signed(keys)
+    ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
+    ctx.set_min_proto_version(SSL.TLS1_2_VERSION)
+    ctx.use_certificate_file(cert)
+    ctx.use_privatekey_file(key)
+    ctx.check_privatekey()
+    # Request a client certificate, including self-signed ones. The handshake
+    # proves possession of the key. Only a locally approved key can skip the UI.
+    ctx.set_verify(SSL.VERIFY_PEER, lambda *_: True)
+    ctx.set_options(SSL.OP_NO_RENEGOTIATION)
+    return ctx
+
+
+class Client(io.RawIOBase):
+    """Socket interface used by StreamRequestHandler, with timed TLS I/O."""
+
+    def __init__(self, sock, context):
+        self.socket = sock
+        sock.setblocking(False)
+        self.tls = SSL.Connection(context, sock)
+        self.tls.set_accept_state()
+
+    def fileno(self):
+        return self.socket.fileno()
+
+    def settimeout(self, seconds):
+        self.timeout = seconds
+
+    def _io(self, operation, *args):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                return operation(*args)
+            except SSL.WantReadError:
+                readers, writers = [self.socket], []
+            except SSL.WantWriteError:
+                readers, writers = [], [self.socket]
+            except SSL.ZeroReturnError as exc:
+                raise EOFError from exc
+            except SSL.Error as exc:
+                raise ConnectionError(str(exc)) from exc
+            if not self.timeout:
+                raise BlockingIOError
+            ready = select.select(readers, writers, [], max(0, deadline - time.monotonic()))
+            if not any(ready):
+                raise TimeoutError('TLS I/O timed out')
+
+    def do_handshake(self):
+        try:
+            self._io(self.tls.do_handshake)
+        except EOFError as exc:
+            raise ConnectionError('client closed during TLS handshake') from exc
+
+    def fingerprint(self):
+        cert = self.tls.get_peer_certificate(as_cryptography=True)
+        if cert is None:
+            return None
+        public = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        return hashlib.sha256(public).hexdigest()
+
+    def readable(self):
+        return True
+
+    def makefile(self, mode, buffering):
+        if mode != 'rb':
+            raise ValueError(mode)
+        return io.BufferedReader(self, buffering if buffering > 0 else io.DEFAULT_BUFFER_SIZE)
+
+    def readinto(self, buffer):
+        try:
+            return self._io(self.tls.recv_into, buffer)
+        except EOFError:
+            return 0
+
+    def sendall(self, data):
+        view = memoryview(data)
+        while view:
+            try:
+                sent = self._io(self.tls.send, view)
+            except EOFError as exc:
+                raise ConnectionError('client closed during TLS write') from exc
+            if not sent:
+                raise ConnectionError('TLS connection closed')
+            view = view[sent:]
+
+
+class Handler(receiver.Handler):
+    def setup(self):
+        self.request = Client(self.request, self.server.context)
+        super().setup()
+        self.server.watcher.peer.key = self.request.fingerprint()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            try:
+                self.request.tls.shutdown()
+            except SSL.Error:
+                pass
+
+
+def label(value, fallback=''):
+    if not isinstance(value, str):
+        return fallback
+    text = ''.join(c for c in value[:160] if c.isprintable()).strip()
+    return text or fallback
+
+
+def preview(ask):
+    files = ask.get('Files') or []
+    links = 'links' in (ask.get('TransferType') or {})
+    if links:
+        urls = [s for s in ask.get('Items', []) if transfer.is_web_link(s)]
+        if not urls or files:
+            return None
+        summary = f'{len(urls)} 个链接'
+        names = [label(s) for s in urls[:5]]
+    else:
+        if not files or len(files) > transfer.MAX_ARCHIVE_MEMBERS:
+            return None
+        summary = f'{len(files)} 个文件'
+        sizes = [f.get('FileSize') for f in files]
+        if all(type(n) is int and 0 <= n < 2**63 for n in sizes):
+            total = sum(sizes)
+            summary += f' · {total / 1e6:.2f} MB' if total >= 1000000 else f' · {total:,} B'
+        names = [label(f.get('FileName'), '未命名文件') for f in files[:5]]
+    if len(urls if links else files) > 5:
+        summary += ' · 仅列出前 5 项'
+    return dict(sender=label(ask.get('SenderComputerName'), '未知设备'),
+                model=label(ask.get('SenderModelName')), summary=summary, names=names)
+
+
+class Approval(receiver.Reporter):
+    def __init__(self, keys, output, timeout=45):
+        self.path = Path(keys) / 'trusted-devices.json'
+        self.output = output
+        self.timeout = timeout
+        self.peer = threading.local()
+        self.condition = threading.Condition()
+        self.pending = None
+        self.closed = False
+
+    def _emit(self, event, **info):
+        print(json.dumps(dict(event=event, **info), ensure_ascii=True), file=self.output, flush=True)
+
+    def _known(self):
+        try:
+            devices = json.loads(self.path.read_text(encoding='utf-8'))
+            return devices if isinstance(devices, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _remember(self, key, sender):
+        devices = self._known()
+        devices[key] = sender
+        temp = tempfile.NamedTemporaryFile('w', dir=self.path.parent, delete=False)
+        try:
+            with temp:
+                json.dump(devices, temp, ensure_ascii=True)
+            os.replace(temp.name, self.path)
+        except OSError:
+            Path(temp.name).unlink(missing_ok=True)
+            raise
+
+    def commands(self, stream):
+        try:
+            for line in stream:
+                with self.condition:
+                    parts = line.strip().split()
+                    if parts == ['forget']:
+                        try:
+                            self.path.unlink(missing_ok=True)
+                            self._emit('cleared')
+                        except OSError:
+                            self._emit('storage_error')
+                    elif (len(parts) == 2 and parts[0] == self.pending and
+                          parts[1] in ('accept', 'trust', 'reject') and self.answer is None):
+                        self.answer = parts[1]
+                        self.condition.notify_all()
+        finally:
+            with self.condition:
+                self.closed = True
+                self.condition.notify_all()
+
+    def asked(self, ask, address, left):
+        info = preview(ask)
+        if not info:
+            return None
+        key = getattr(self.peer, 'key', None)
+        with self.condition:
+            if self.closed:
+                return None
+            if not key or key not in self._known():
+                if self.pending:
+                    return None  # Never stack prompts for different senders.
+                self.pending = secrets.token_hex(16)
+                self.answer = None
+                until = time.monotonic() + self.timeout
+                try:
+                    self._emit('ask', id=self.pending, canTrust=bool(key), **info)
+                    while not self.closed and time.monotonic() < until and not left():
+                        if self.answer:
+                            break
+                        self.condition.wait(0.2)
+                    else:
+                        return None
+                    if self.answer == 'reject':
+                        return None
+                    if key and self.answer == 'trust':
+                        try:
+                            self._remember(key, info['sender'])
+                        except OSError:
+                            self._emit('storage_error')
+                finally:
+                    old, self.pending = self.pending, None
+                    self._emit('closed', id=old)
+        # receiver.Handler consumes this once, on this same TLS connection.
+        return time.monotonic() + 30 if ask.get('Files') else 0
+
+    def upload_started(self, accepted, tid, total):
+        return True if accepted and time.monotonic() < accepted else None
+
+
+def listen(settings, gate):
+    context = server_context(settings.keys)
+    server = receiver.bind_receiver(settings.port, settings, gate, proxy=True)
+    server.context = context
+    server.RequestHandlerClass = Handler
+    return server
+
+
+def main():
+    settings = receiver.parse_args(sys.argv[1:])
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format='%(asctime)s %(levelname)s %(message)s')
+    address = Path(settings.mdns_address_file).read_text(encoding='ascii').strip()
+    service = receiver.stable_service_id(address, settings.keys)
+    announcer = receiver.ProxyAnnouncer(
+        mdns.Service(receiver.SERVICE_TYPE, service, f'{service}.local', address,
+                     settings.port, f'flags={settings.flags}'), settings.mdns_proxy_port)
+    gate = Approval(settings.keys, sys.stdout)
+    with listen(settings, gate) as server:
+        threading.Thread(target=gate.commands, args=(sys.stdin,), daemon=True).start()
+        announcer.start()
+        logging.info('receiving as %s (approval enabled)', settings.name)
+        try:
+            server.serve_forever()
+        finally:
+            announcer.stop()
+            server.reset_sessions()
+
+
+if __name__ == '__main__':
+    main()

@@ -56,7 +56,7 @@ $wpfArgument = @("/r:$wpf\PresentationCore.dll", "/r:$wpf\PresentationFramework.
                  "/r:$framework\System.Xaml.dll", "/codepage:65001")
 # Use the same embedded views in the app and the offline UI tests. No loose
 # markup is read from the install folder.
-foreach ($view in 'BridgeStyles.xaml', 'SendWindow.xaml', 'DeviceName.xaml') {
+foreach ($view in 'BridgeStyles.xaml', 'SendWindow.xaml', 'DeviceName.xaml', 'ReceiveDialog.xaml') {
     $path = Join-Path $root "src\supervisor\$view"
     $wpfArgument += "/resource:$path,$view"
 }

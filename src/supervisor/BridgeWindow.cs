@@ -103,6 +103,43 @@ internal abstract class BridgeWindow : Window
     }
 }
 
+internal sealed class ReceiveDialog : BridgeWindow
+{
+    public readonly string RequestId;
+    public string Decision { get; private set; }
+
+    public ReceiveDialog(System.Collections.Generic.Dictionary<string, object> message)
+        : base("ReceiveDialog.xaml", "隔空投送 · DropBridge", 444, 398, false)
+    {
+        Topmost = true;
+        Decision = "reject";
+        RequestId = SendText.Text(message, "id");
+        Part<TextBlock>("Sender").Text = SendText.Text(message, "sender");
+        string kind = SendText.Kind(SendText.Text(message, "model") ?? "");
+        Part<TextBlock>("Summary").Text = (kind == "" ? "" : kind + "  ·  ") + SendText.Text(message, "summary");
+        object value;
+        var files = Part<StackPanel>("Names");
+        if (message.TryGetValue("names", out value) && value is object[])
+            foreach (string name in (object[])value)
+                files.Children.Add(new TextBlock { Text = name, ToolTip = name,
+                    TextTrimming = TextTrimming.CharacterEllipsis, LineHeight = 21 });
+        var trust = Part<CheckBox>("Trust");
+        trust.IsEnabled = message.TryGetValue("canTrust", out value) && object.Equals(value, true);
+        if (!trust.IsEnabled)
+            Part<TextBlock>("TrustHint").Text = "对方未提供设备密钥，仅可接受本次传输。";
+        Part<Button>("Accept").Click += delegate
+        {
+            Decision = trust.IsEnabled && trust.IsChecked == true ? "trust" : "accept";
+            Close();
+        };
+        Part<Button>("Reject").Click += delegate { Close(); };
+        PreviewKeyDown += delegate(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == System.Windows.Input.Key.Escape) Close();
+        };
+    }
+}
+
 internal sealed class DeviceNameDialog : BridgeWindow
 {
     private readonly TextBox _name;
