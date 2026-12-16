@@ -63,6 +63,17 @@ internal static class LinkStateTest
         activity.Read(null, later.AddHours(2));
         Require(!activity.Busy && activity.QuietSeconds(ready, later.AddHours(3)) < 0, "EOF leaked transfer state");
         Console.WriteLine("PASS: overlapping uploads, rejection, stall, long transfer and EOF");
+        const string down = "{\"event\":\"mdns\",\"degraded\":true}";
+        const string up = "{\"event\":\"mdns\",\"degraded\":false}";
+        activity.Read(one, ready);
+        Require(activity.Read(down, ready) && activity.DiscoveryDegraded, "mDNS error was missed");
+        activity.Read("{\"event\":\"mdns\",\"degraded\":\"false\"}", ready);
+        Require(activity.DiscoveryDegraded && activity.Busy, "invalid mDNS event changed state");
+        Require(activity.Read(up, ready) && !activity.DiscoveryDegraded && activity.Busy, "mDNS recovery");
+        activity.Read(down, ready);
+        activity.Read(null, ready);
+        Require(!activity.DiscoveryDegraded, "stale mDNS alert after EOF");
+        Console.WriteLine("PASS: mDNS failure, recovery and EOF");
         Require(supervisor.RadioArguments == "149 80", "the default width");
         Require(supervisor.NarrowBand() && supervisor.Width == 40, "80 -> 40");
         Require(supervisor.NarrowBand() && supervisor.Width == 20, "40 -> 20");

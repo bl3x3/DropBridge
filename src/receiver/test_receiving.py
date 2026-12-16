@@ -1,4 +1,4 @@
-"""Receiver confirmation over loopback TLS, with no radio, mDNS or desktop access."""
+"""Receiver confirmation and proxy announcements over loopback, without a radio."""
 import http.client
 import io
 import json
@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'upstream' / 'winawdl' / 'airdrop'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -25,6 +27,7 @@ class Events(io.StringIO):
         super().__init__()
         self.prompts = []
         self.uploads = queue.Queue()
+        self.discovery = queue.Queue()
         self.commands = queue.Queue()
         self.choice = 'reject'
 
@@ -33,11 +36,99 @@ class Events(io.StringIO):
             event = json.loads(text)
             if event['event'] == 'uploads':
                 self.uploads.put(event)
+            if event['event'] == 'mdns':
+                self.discovery.put(event['degraded'])
             if event['event'] == 'ask':
                 self.prompts.append(event)
                 if self.choice:
                     self.commands.put(event['id'] + ' ' + self.choice)
         return super().write(text)
+
+
+class AnnouncerTest(unittest.TestCase):
+    def setUp(self):
+        self.events = Events()
+        self.proxy = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(self.proxy.close)
+        self.proxy.bind(('127.0.0.1', 0))
+        self.proxy.settimeout(3)
+        self.service = receiving.mdns.Service(receiving.receiver.SERVICE_TYPE, '123456abcdef',
+                                              'test.local', 'fe80::1', 8771, 'flags=1019')
+        self.ann = receiving.Announcer(self.service, self.proxy.getsockname()[1],
+                                       receiving.Approval('.', self.events))
+        self.ann.RETRY_SECONDS = 0.01
+        self.addCleanup(self.ann.stop)
+
+    def broken(self):
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.recv.side_effect = ConnectionResetError(10054, 'UDP reset')
+        return sock
+
+    def test_reset_then_real_udp_and_query(self):
+        first = self.broken()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second, \
+                mock.patch.object(socket, 'socket', side_effect=[first, second]):
+            self.ann.start()
+            try:
+                for _ in range(3):
+                    packet, address = self.proxy.recvfrom(9000)
+                    self.assertEqual(packet, self.service.response())
+                first.__exit__.assert_called_once()
+                self.proxy.sendto(receiving.mdns.query([(self.service.type_name, 12)]), address)
+                self.proxy.settimeout(0.4)
+                for _ in range(2):
+                    self.assertEqual(self.proxy.recv(9000), packet)
+                self.assertTrue(self.events.discovery.empty())
+            finally:
+                self.ann.stop()
+            self.assertEqual(self.proxy.recv(9000), self.service.response(alive=False))
+
+    def test_repeated_errors_report_and_clear_once(self):
+        send_error = self.broken()
+        send_error.send.side_effect = OSError('send failed')
+        reply_error = self.broken()
+        reply_error.recv.side_effect = [receiving.mdns.query([(self.service.type_name, 12)])]
+        reply_error.send.side_effect = [1, 1, 1, OSError('reply failed')]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as good, \
+                mock.patch.object(socket, 'socket', side_effect=[
+                    OSError('open failed'), send_error, self.broken(), reply_error, good]):
+            self.ann.start()
+            try:
+                self.assertTrue(self.events.discovery.get(timeout=3))
+                self.assertEqual(self.proxy.recv(9000), self.service.response())
+                self.assertFalse(self.events.discovery.get(timeout=3))
+                self.assertTrue(self.events.discovery.empty())
+                self.assertTrue(self.ann.thread.is_alive())
+            finally:
+                self.ann.stop()
+
+    def test_stop_interrupts_retry(self):
+        self.ann.RETRY_SECONDS = 8
+        self.ann.ALERT_AFTER = 1
+        with mock.patch.object(socket, 'socket', side_effect=OSError('open failed')):
+            self.ann.start()
+            self.assertTrue(self.events.discovery.get(timeout=2))
+            start = time.monotonic()
+            self.ann.stop()
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertFalse(self.ann.thread.is_alive())
+
+    def test_watchdog_replaces_only_dead_worker(self):
+        with mock.patch.object(self.ann, '_run', return_value=None):
+            self.ann.start()
+            dead = self.ann.thread
+            dead.join(1)
+        self.ann.start()
+        worker = self.ann.thread
+        self.assertIsNot(dead, worker)
+        self.assertEqual(self.proxy.recv(9000), self.service.response())
+        self.ann.start()
+        self.assertIs(self.ann.thread, worker)
+        self.ann.stop()
+        self.ann.start()
+        self.assertIs(self.ann.thread, worker)
+        self.assertFalse(worker.is_alive())
 
 
 class ReceiveTest(unittest.TestCase):

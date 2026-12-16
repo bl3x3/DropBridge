@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import socket
 import sys
 import tempfile
 import threading
@@ -281,40 +282,100 @@ class Approval(receiver.Reporter):
                 self.condition.notify_all()
 
 
-class Announcer(receiver.ProxyAnnouncer):
-    """Share the admission lock with the receiver, including the initial burst."""
+class Announcer:
+    """Keep local proxy announcements alive independently of the TLS server."""
+
+    RETRY_SECONDS = 0.25
+    ALERT_AFTER = 3
 
     def __init__(self, service, port, gate):
-        super().__init__(service, port)
+        self.service = service
+        self.port = port
         self.gate = gate
+        self.thread = None
+        self.stopping = threading.Event()
+        self.failures = 0
+
+    def start(self):
+        # Called on the server thread at startup and by serve_forever's
+        # periodic service_actions hook, even if no HTTP connections arrive.
+        if self.stopping.is_set() or (self.thread and self.thread.is_alive()):
+            return
+        if self.thread:
+            self._failed('worker exited unexpectedly')
+        self.thread = threading.Thread(target=self._run, name='mdns-proxy', daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        with self.gate.condition:
+            self.gate.condition.notify_all()
+        if self.thread:
+            self.thread.join()
+
+    def _failed(self, error):
+        self.failures += 1
+        if self.failures in (1, self.ALERT_AFTER) or self.failures % 8 == 0:
+            logging.warning('mDNS proxy failure #%d, retrying: %s', self.failures, error)
+        if self.failures == self.ALERT_AFTER:
+            with self.gate.condition:
+                self.gate._emit('mdns', degraded=True)
 
     def _run(self):
-        self.sock.settimeout(0.2)
+        while not self.stopping.is_set():
+            if self.failures:
+                delay = min(8.0, self.RETRY_SECONDS * 2 ** min(self.failures - 1, 5))
+                if self.stopping.wait(delay):
+                    return
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(0.2)
+                    sock.bind(('127.0.0.1', 0))
+                    sock.connect(('127.0.0.1', self.port))
+                    self._announce(sock)
+                    if not self.stopping.is_set():
+                        raise RuntimeError('announcement loop returned early')
+                    sock.send(self.service.response(alive=False))
+            except Exception as error:
+                if not self.stopping.is_set():
+                    self._failed(error)
+
+    def _announce(self, sock):
         response = self.service.response()
         burst = 3
         due = 0
         while not self.stopping.is_set():
+            renewal = False
             with self.gate.condition:
                 if self.gate.uploads:
                     self.gate.condition.wait(0.2)
                     due = 0
                     continue
                 if time.monotonic() >= due:
-                    self.sock.send(response)
+                    renewal = burst == 0
+                    sock.send(response)
                     burst = max(0, burst - 1)
                     due = time.monotonic() + (0.1 if burst else 0.5)
             if burst:
                 self.stopping.wait(0.1)
                 continue
             try:
-                packet = self.sock.recv(9000)
+                packet = sock.recv(9000)
             except TimeoutError:
-                continue
-            if mdns.question_names(packet) & self.service.names():
+                packet = None
+            if packet and mdns.question_names(packet) & self.service.names():
                 with self.gate.condition:
                     if not self.gate.uploads:
-                        self.sock.send(response)
-                        self.sock.send(response)
+                        sock.send(response)
+                        sock.send(response)
+            # A connected UDP send may succeed before recv reports WSAECONNRESET.
+            # Wait through the first renewal and read before clearing the alert.
+            if renewal and self.failures:
+                logging.info('mDNS proxy announcements resumed')
+                if self.failures >= self.ALERT_AFTER:
+                    with self.gate.condition:
+                        self.gate._emit('mdns', degraded=False)
+                self.failures = 0
 
 
 def listen(settings, gate):
@@ -337,6 +398,7 @@ def main():
                      settings.port, f'flags={settings.flags}'), settings.mdns_proxy_port, gate)
     with listen(settings, gate) as server:
         threading.Thread(target=gate.commands, args=(sys.stdin,), daemon=True).start()
+        server.service_actions = announcer.start
         announcer.start()
         logging.info('receiving as %s (approval enabled)', settings.name)
         try:

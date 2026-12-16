@@ -422,9 +422,11 @@ internal sealed class ReceiveActivity
     private readonly object _gate = new object();
     private int _active;
     private bool _stalled;
+    private volatile bool _discoveryDegraded;
     private DateTime _last, _ended;
 
     public bool Busy { get { lock (_gate) return _active > 0; } }
+    public bool DiscoveryDegraded { get { return _discoveryDegraded; } }
 
     public void Touch(DateTime now)
     {
@@ -439,13 +441,22 @@ internal sealed class ReceiveActivity
             {
                 _active = 0;
                 _stalled = false;
+                _discoveryDegraded = false;
                 _ended = DateTime.MinValue;
             }
             return false; // EOF also closes any pending approval dialog.
         }
         var message = SendEngine.Parse(line);
-        if (message == null || SendText.Text(message, "event") != "uploads") return false;
+        if (message == null) return false;
+        string kind = SendText.Text(message, "event");
         object value;
+        if (kind == "mdns")
+        {
+            if (message.TryGetValue("degraded", out value) && value is bool)
+                _discoveryDegraded = (bool)value;
+            return true;
+        }
+        if (kind != "uploads") return false;
         if (!message.TryGetValue("active", out value) || !(value is int) || (int)value < 0) return true;
         lock (_gate)
         {
@@ -981,6 +992,7 @@ internal sealed class Supervisor
 
     private volatile ReceiveActivity _activity = new ReceiveActivity();
     public bool Uploading { get { return _activity.Busy; } }
+    public bool DiscoveryDegraded { get { return _activity.DiscoveryDegraded; } }
     public bool TakeStalled() { return _activity.TakeStalled(); }
     public double QuietSeconds(DateTime ready) { return _activity.QuietSeconds(ready, DateTime.UtcNow); }
 
@@ -2867,6 +2879,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private string RunningText()
     {
+        if (_supervisor.DiscoveryDegraded) return "状态：设备发现异常，正在重试…";
         return "状态：运行中（" + _supervisor.BandText + "）";
     }
 
@@ -3571,6 +3584,7 @@ internal sealed class TrayApp : ApplicationContext
         text.AppendLine("exe: " + Application.ExecutablePath);
         text.AppendLine("root: " + _supervisor.Root);
         text.AppendLine("running: " + _supervisor.Running + "  allAlive: " + _supervisor.AllAlive);
+        text.AppendLine("mDNS proxy degraded: " + _supervisor.DiscoveryDegraded);
         text.AppendLine("os: " + Environment.OSVersion.VersionString);
         text.AppendLine("logs: " + _supervisor.LogDirectory);
         try
