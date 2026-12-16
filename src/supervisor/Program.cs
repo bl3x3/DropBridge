@@ -415,6 +415,68 @@ internal sealed class Child
     }
 }
 
+// One instance per receiver. Old pipe callbacks can never reset the state
+// of a replacement process. The receiver reports absolute counts in order.
+internal sealed class ReceiveActivity
+{
+    private readonly object _gate = new object();
+    private int _active;
+    private bool _stalled;
+    private DateTime _last, _ended;
+
+    public bool Busy { get { lock (_gate) return _active > 0; } }
+
+    public void Touch(DateTime now)
+    {
+        lock (_gate) if (now > _last) _last = now;
+    }
+
+    public bool Read(string line, DateTime now)
+    {
+        if (line == null)
+        {
+            lock (_gate)
+            {
+                _active = 0;
+                _stalled = false;
+                _ended = DateTime.MinValue;
+            }
+            return false; // EOF also closes any pending approval dialog.
+        }
+        var message = SendEngine.Parse(line);
+        if (message == null || SendText.Text(message, "event") != "uploads") return false;
+        object value;
+        if (!message.TryGetValue("active", out value) || !(value is int) || (int)value < 0) return true;
+        lock (_gate)
+        {
+            if (_active > 0 && (int)value == 0) _ended = now;
+            _active = (int)value;
+            if (message.TryGetValue("stalled", out value) && object.Equals(value, true)) _stalled = true;
+            if (now > _last) _last = now;
+        }
+        return true;
+    }
+
+    public bool TakeStalled()
+    {
+        lock (_gate)
+        {
+            bool result = _stalled;
+            _stalled = false;
+            return result;
+        }
+    }
+
+    public double QuietSeconds(DateTime ready, DateTime now)
+    {
+        lock (_gate)
+        {
+            if (_active > 0 || ready == DateTime.MinValue || _ended <= ready) return -1;
+            return (now - _last).TotalSeconds;
+        }
+    }
+}
+
 internal sealed class Supervisor
 {
     // Shared with airbridge_radio.exe: signalling it closes the radio's listener,
@@ -894,6 +956,8 @@ internal sealed class Supervisor
 
     private Child NewReceiver()
     {
+        var activity = new ReceiveActivity();
+        _activity = activity;
         var child = new Child("receiver", PythonPath(),
             // "--name=value": a name that starts with "-" (e.g. "-PC") would
             // otherwise be read by argparse as an option and stop the receiver.
@@ -903,48 +967,22 @@ internal sealed class Supervisor
             " --outdir " + QuoteArgument(ReceivedDirectory) +
             " --keys " + QuoteArgument(Path.Combine(_data, "keys")),
             new Dictionary<string, string> { { "PYTHONUNBUFFERED", "1" } },
-            _root, "receiving as", _log, OnReceiverLine);
+            _root, "receiving as", _log, delegate(string line) { OnReceiverLine(activity, line); });
         // Incoming names may span log lines. Only the dedicated JSON stream
         // can ask the user for a decision. Replies go to the originating process.
         child.ProtocolOutput = delegate(string line)
         {
+            if (activity.Read(line, DateTime.UtcNow)) return;
             Action<Child, string> handler = ReceiverEvent;
             if (handler != null) handler(child, line);
         };
         return child;
     }
 
-    /* Q51: after a finished upload the phone kept the AWDL link up but stopped
-     * sending us data frames, so it no longer listed this PC. The likely cause is
-     * fixed (awdld never raised its election counter, so Apple devices stopped
-     * following it after ~10 s); a Mac has since taken 14 transfers in a row
-     * without a refresh. Not yet confirmed with an iPhone, so the tray still
-     * gives awdld a fresh address after a transfer, which now takes ~0.5 s. The
-     * receiver's access-log lines say when a transfer ended and whether another
-     * one is under way. */
-    private long _transferEndTicks;
-    private long _transferActivityTicks;
-    private int _uploading;
-
-    public DateTime TransferEndUtc
-    {
-        get { return new DateTime(Interlocked.Read(ref _transferEndTicks), DateTimeKind.Utc); }
-    }
-
-    public DateTime TransferActivityUtc
-    {
-        get { return new DateTime(Interlocked.Read(ref _transferActivityTicks), DateTimeKind.Utc); }
-    }
-
-    /// <summary>An upload body is being received (bounded so a lost end line cannot pin it).</summary>
-    public bool Uploading
-    {
-        get
-        {
-            return Thread.VolatileRead(ref _uploading) != 0 &&
-                   (DateTime.UtcNow - TransferActivityUtc).TotalMinutes < 10;
-        }
-    }
+    private volatile ReceiveActivity _activity = new ReceiveActivity();
+    public bool Uploading { get { return _activity.Busy; } }
+    public bool TakeStalled() { return _activity.TakeStalled(); }
+    public double QuietSeconds(DateTime ready) { return _activity.QuietSeconds(ready, DateTime.UtcNow); }
 
     /// <summary>Raised on the receiver's reader thread with the stored file's path.</summary>
     public event Action<string> FileStored;
@@ -966,7 +1004,7 @@ internal sealed class Supervisor
         return name;
     }
 
-    private void OnReceiverLine(string line)
+    private void OnReceiverLine(ReceiveActivity activity, string line)
     {
         string stored = StoredName(line);
         if (stored != null)
@@ -976,42 +1014,13 @@ internal sealed class Supervisor
             if (handler != null && File.Exists(path)) handler(path);
             return;
         }
-        long now = DateTime.UtcNow.Ticks;
-        // Access-log form: 127.0.0.1 "POST /Upload HTTP/1.1" 200 -  (any status ends it)
-        if (line.IndexOf("\"POST /Upload ", StringComparison.Ordinal) >= 0)
-        {
-            if (UploadStalled(line)) Interlocked.Exchange(ref _stalled, 1);
-            Interlocked.Exchange(ref _uploading, 0);
-            Interlocked.Exchange(ref _transferActivityTicks, now);
-            Interlocked.Exchange(ref _transferEndTicks, now);
-            return;
-        }
-        if (line.IndexOf("sender announces", StringComparison.Ordinal) >= 0)
-        {
-            Interlocked.Exchange(ref _uploading, 1);
-            Interlocked.Exchange(ref _transferActivityTicks, now);
-            return;
-        }
         if (line.IndexOf("connection from", StringComparison.Ordinal) >= 0 ||
             line.IndexOf("\"POST /Ask ", StringComparison.Ordinal) >= 0 ||
             line.IndexOf("\"POST /Discover ", StringComparison.Ordinal) >= 0)
         {
-            Interlocked.Exchange(ref _transferActivityTicks, now);
+            activity.Touch(DateTime.UtcNow);
         }
     }
-
-    private int _stalled;
-
-    /// <summary>The data of an upload stopped coming (408), as opposed to one the
-    /// sender ended or this PC refused.</summary>
-    public static bool UploadStalled(string line)
-    {
-        int at = line.IndexOf("\"POST /Upload ", StringComparison.Ordinal);
-        return at >= 0 && line.IndexOf("\" 408 ", at, StringComparison.Ordinal) > 0;
-    }
-
-    /// <summary>Whether an upload stalled since the last call.</summary>
-    public bool TakeStalled() { return Interlocked.Exchange(ref _stalled, 0) != 0; }
 
     public List<string> DeadNames()
     {
@@ -2782,12 +2791,8 @@ internal sealed class TrayApp : ApplicationContext
             _supervisor.Log("the data of a transfer stopped coming");
         }
         if (!_prefs.RefreshAfterTransfer && !_slowTransfer) return;
-        DateTime ended = _supervisor.TransferEndUtc;
-        if (_chainReadyUtc == DateTime.MinValue || ended <= _chainReadyUtc) return;
-        if (_supervisor.Uploading || Sending || _incoming != null) return;
-        DateTime last = _supervisor.TransferActivityUtc;
-        if (last < ended) last = ended;
-        double quiet = (DateTime.UtcNow - last).TotalSeconds;
+        if (Sending || _incoming != null) return;
+        double quiet = _supervisor.QuietSeconds(_chainReadyUtc);
         if (quiet < RefreshQuietSeconds) return;
         bool resetRadio = _slowTransfer && (DateTime.UtcNow - _lastSlowResetUtc).TotalMinutes >= 10;
         _slowTransfer = false;

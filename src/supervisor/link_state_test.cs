@@ -42,10 +42,27 @@ internal static class LinkStateTest
         Require(supervisor.NobodyUsesTheLink, "nobody in range, yet the link counts as used");
         Console.WriteLine("PASS: peers and followers");
 
-        // A stall counts against the channel width; a refusal or an end does not.
-        Require(Supervisor.UploadStalled(stamp + "127.0.0.1 \"POST /Upload HTTP/1.1\" 408 -"), "a stall was missed");
-        Require(!Supervisor.UploadStalled(stamp + "127.0.0.1 \"POST /Upload HTTP/1.1\" 200 -"), "a finished upload");
-        Require(!Supervisor.UploadStalled(stamp + "127.0.0.1 \"POST /Ask HTTP/1.1\" 408 -"), "another request");
+        DateTime ready = DateTime.UtcNow;
+        var activity = new ReceiveActivity();
+        const string one = "{\"event\":\"uploads\",\"active\":1}";
+        const string end = "{\"event\":\"uploads\",\"active\":0}";
+        activity.Read(one, ready.AddSeconds(1));
+        activity.Read("{\"event\":\"uploads\",\"active\":2}", ready.AddSeconds(2));
+        activity.Read(stamp + "127.0.0.1 \"POST /Upload HTTP/1.1\" 503 -", ready.AddSeconds(3));
+        Require(activity.Busy && !activity.TakeStalled(), "rejected request changed active uploads");
+        activity.Read("{\"event\":\"uploads\",\"active\":1,\"stalled\":true}", ready.AddSeconds(4));
+        Require(activity.TakeStalled() && !activity.TakeStalled(), "timeout should be consumed once");
+        DateTime later = ready.AddMinutes(11);
+        Require(activity.Busy && activity.QuietSeconds(ready, later) < 0, "long upload lost protection");
+        activity.Read(end, later);
+        Require(!activity.Busy && activity.QuietSeconds(ready, later.AddSeconds(9)) == 9, "last upload sets clock");
+        activity.Touch(later.AddSeconds(10));
+        Require(activity.QuietSeconds(ready, later.AddSeconds(12)) == 2, "new activity did not defer refresh");
+        activity.Read(one, later.AddSeconds(14));
+        Require(activity.QuietSeconds(ready, later.AddHours(2)) < 0, "previous completion restarted an active transfer");
+        activity.Read(null, later.AddHours(2));
+        Require(!activity.Busy && activity.QuietSeconds(ready, later.AddHours(3)) < 0, "EOF leaked transfer state");
+        Console.WriteLine("PASS: overlapping uploads, rejection, stall, long transfer and EOF");
         Require(supervisor.RadioArguments == "149 80", "the default width");
         Require(supervisor.NarrowBand() && supervisor.Width == 40, "80 -> 40");
         Require(supervisor.NarrowBand() && supervisor.Width == 20, "40 -> 20");

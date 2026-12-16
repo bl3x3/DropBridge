@@ -114,6 +114,20 @@ class Handler(receiver.Handler):
         super().setup()
         self.server.watcher.peer.key = self.request.fingerprint()
 
+    def handle_upload(self):
+        # The upstream handler admits an upload only after checking the media
+        # type, the slot limit and the decision on this connection. Always
+        # release our own token, even if the final HTTP reply cannot be sent.
+        self.upload_status = None
+        try:
+            super().handle_upload()
+        finally:
+            self.server.watcher.upload_ended(self.upload_status == 408)
+
+    def send_response(self, code, message=None):
+        self.upload_status = code
+        super().send_response(code, message)
+
     def finish(self):
         try:
             super().finish()
@@ -164,6 +178,7 @@ class Approval(receiver.Reporter):
         self.condition = threading.Condition()
         self.pending = None
         self.closed = False
+        self.uploads = set()
 
     def _emit(self, event, **info):
         print(json.dumps(dict(event=event, **info), ensure_ascii=True), file=self.output, flush=True)
@@ -243,7 +258,63 @@ class Approval(receiver.Reporter):
         return time.monotonic() + 30 if ask.get('Files') else 0
 
     def upload_started(self, accepted, tid, total):
-        return True if accepted and time.monotonic() < accepted else None
+        if not accepted or time.monotonic() >= accepted:
+            return None
+        # TransferID comes from the sender and may repeat. Each admitted
+        # request gets an independent token on its own handler thread.
+        token = object()
+        with self.condition:
+            self.peer.upload = token
+            self.uploads.add(token)
+            self._emit('uploads', active=len(self.uploads))
+        return token
+
+    def upload_ended(self, stalled):
+        token = getattr(self.peer, 'upload', None)
+        if token is None:
+            return
+        with self.condition:
+            del self.peer.upload
+            self.uploads.remove(token)
+            self._emit('uploads', active=len(self.uploads), stalled=stalled)
+            if not self.uploads:
+                self.condition.notify_all()
+
+
+class Announcer(receiver.ProxyAnnouncer):
+    """Share the admission lock with the receiver, including the initial burst."""
+
+    def __init__(self, service, port, gate):
+        super().__init__(service, port)
+        self.gate = gate
+
+    def _run(self):
+        self.sock.settimeout(0.2)
+        response = self.service.response()
+        burst = 3
+        due = 0
+        while not self.stopping.is_set():
+            with self.gate.condition:
+                if self.gate.uploads:
+                    self.gate.condition.wait(0.2)
+                    due = 0
+                    continue
+                if time.monotonic() >= due:
+                    self.sock.send(response)
+                    burst = max(0, burst - 1)
+                    due = time.monotonic() + (0.1 if burst else 0.5)
+            if burst:
+                self.stopping.wait(0.1)
+                continue
+            try:
+                packet = self.sock.recv(9000)
+            except TimeoutError:
+                continue
+            if mdns.question_names(packet) & self.service.names():
+                with self.gate.condition:
+                    if not self.gate.uploads:
+                        self.sock.send(response)
+                        self.sock.send(response)
 
 
 def listen(settings, gate):
@@ -260,10 +331,10 @@ def main():
                         format='%(asctime)s %(levelname)s %(message)s')
     address = Path(settings.mdns_address_file).read_text(encoding='ascii').strip()
     service = receiver.stable_service_id(address, settings.keys)
-    announcer = receiver.ProxyAnnouncer(
-        mdns.Service(receiver.SERVICE_TYPE, service, f'{service}.local', address,
-                     settings.port, f'flags={settings.flags}'), settings.mdns_proxy_port)
     gate = Approval(settings.keys, sys.stdout)
+    announcer = Announcer(
+        mdns.Service(receiver.SERVICE_TYPE, service, f'{service}.local', address,
+                     settings.port, f'flags={settings.flags}'), settings.mdns_proxy_port, gate)
     with listen(settings, gate) as server:
         threading.Thread(target=gate.commands, args=(sys.stdin,), daemon=True).start()
         announcer.start()

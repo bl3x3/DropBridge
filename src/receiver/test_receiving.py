@@ -24,12 +24,15 @@ class Events(io.StringIO):
     def __init__(self):
         super().__init__()
         self.prompts = []
+        self.uploads = queue.Queue()
         self.commands = queue.Queue()
         self.choice = 'reject'
 
     def write(self, text):
         if text.strip():
             event = json.loads(text)
+            if event['event'] == 'uploads':
+                self.uploads.put(event)
             if event['event'] == 'ask':
                 self.prompts.append(event)
                 if self.choice:
@@ -104,6 +107,62 @@ class ReceiveTest(unittest.TestCase):
         self.assert_refused(conn)
         self.assertEqual(self.ask(self.connect(), 'reject'), 401)
         self.assertFalse(self.gate.path.exists())
+
+    def test_two_uploads_and_rejected_third(self):
+        # Both requests have the same (absent) TransferID. Keep both bodies
+        # outstanding until a third request has been refused.
+        body = b''.join(sender.archive_body(self.files, sender.Progress(150000)))
+        clients = [self.connect() for _ in range(3)]
+        for index, conn in enumerate(clients):
+            self.assertEqual(self.ask(conn, 'accept'), 200)
+            conn.putrequest('POST', '/Upload')
+            conn.putheader('Content-Type', 'application/x-dvzip')
+            conn.putheader('Content-Length', str(len(body)))
+            conn.endheaders()
+            if index < 2:
+                self.assertEqual(self.events.uploads.get(timeout=2)['active'], index + 1)
+        self.assertEqual(clients[2].getresponse().status, 503)
+        self.assertEqual(len(self.gate.uploads), 2)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as proxy:
+            proxy.bind(('127.0.0.1', 0))
+            service = receiving.mdns.Service(receiving.receiver.SERVICE_TYPE, '123456abcdef',
+                                             'test.local', 'fe80::1', 8771, 'flags=1019')
+            ann = receiving.Announcer(service, proxy.getsockname()[1], self.gate)
+            ann.start()
+            try:
+                clients[1].send(body)
+                response = clients[1].getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
+                self.assertEqual(self.events.uploads.get(timeout=2)['active'], 1)
+                proxy.settimeout(0.35)
+                with self.assertRaises(TimeoutError):
+                    proxy.recv(9000)
+                clients[0].send(body)
+                response = clients[0].getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
+                self.assertEqual(self.events.uploads.get(timeout=2)['active'], 0)
+                proxy.settimeout(2)
+                self.assertEqual(proxy.recv(9000), service.response())
+                self.assertTrue(self.events.uploads.empty())
+                for name in ('照片.jpg', '照片-1.jpg'):
+                    self.assertEqual((self.dest / name).read_bytes(), self.file.read_bytes())
+            finally:
+                ann.stop()
+
+    def test_interrupted_body(self):
+        conn = self.connect()
+        self.assertEqual(self.ask(conn, 'accept'), 200)
+        conn.putrequest('POST', '/Upload')
+        conn.putheader('Content-Type', 'application/x-dvzip')
+        conn.putheader('Content-Length', '10000')
+        conn.endheaders()
+        self.assertEqual(self.events.uploads.get(timeout=2)['active'], 1)
+        conn.close()
+        self.assertEqual(self.events.uploads.get(timeout=2)['active'], 0)
+        self.assertFalse(self.gate.uploads)
+        self.assertFalse(list(self.dest.iterdir()))
 
     def test_pinned_key_not_name(self):
         self.assertEqual(self.ask(self.connect(), 'trust'), 200)
