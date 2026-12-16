@@ -568,9 +568,13 @@ internal sealed class Supervisor
         try
         {
             TryCreateDirectory(target);
-            string probe = Path.Combine(target, ".dropbridge-write-test");
-            File.WriteAllText(probe, "ok");
-            File.Delete(probe);
+            // Never truncate a user's file, even if another writer wins the race.
+            string probe = Path.Combine(target, Path.GetRandomFileName());
+            using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 4096, FileOptions.DeleteOnClose))
+            {
+                stream.WriteByte(1);
+            }
         }
         catch (Exception problem)
         {
@@ -2408,46 +2412,16 @@ internal sealed class TrayApp : ApplicationContext
      * Either way, write "<name>-still.jpg" next to it once. */
     private static readonly string[] StillExtensions = { ".heic", ".heif", ".jpg", ".jpeg", ".png" };
     private static readonly string[] MotionExtensions = { ".mov", ".mp4" };
-    private static readonly HashSet<string> StillCopyTargets =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
     private void MaybeCreateStillCopy(string path, string name)
     {
         if (!_prefs.StillCopy) return;
         string extension = Path.GetExtension(name).ToLowerInvariant();
-        if (name.EndsWith("-still.jpg", StringComparison.OrdinalIgnoreCase)) return;
-
-        bool still = Array.IndexOf(StillExtensions, extension) >= 0;
-        bool motion = Array.IndexOf(MotionExtensions, extension) >= 0;
-        if (!still && !motion) return;
-
+        // @stored follows extraction of the whole archive. Only the still
+        // starts a conversion, so a late MOV notification cannot make a second JPG.
+        bool heic = extension == ".heic" || extension == ".heif";
+        if (!heic && extension != ".png") return;
         string directory = Path.GetDirectoryName(path);
         string stem = Path.GetFileNameWithoutExtension(name);
-        string source = null;
-        if (still)
-        {
-            source = path;
-        }
-        else
-        {
-            // The movie half of a pair: the still may be .HEIC, .JPG or .PNG.
-            for (int attempt = 0; attempt < 10 && source == null; attempt++)
-            {
-                foreach (string candidate in StillExtensions)
-                {
-                    string sibling = Path.Combine(directory, stem + candidate);
-                    if (File.Exists(sibling)) { source = sibling; break; }
-                }
-                if (source == null) Thread.Sleep(300);
-            }
-            if (source == null) return;
-        }
-
-        // Wait briefly for the movie half so a plain still is not mistaken for a
-        // Live Photo; HEIC is worth converting even without one.
-        bool heic = extension == ".heic" || extension == ".heif" ||
-                    source.EndsWith(".heic", StringComparison.OrdinalIgnoreCase) ||
-                    source.EndsWith(".heif", StringComparison.OrdinalIgnoreCase);
         bool live = false;
         for (int attempt = 0; attempt < 10 && !live; attempt++)
         {
@@ -2458,39 +2432,15 @@ internal sealed class TrayApp : ApplicationContext
             if (!live) Thread.Sleep(300);
         }
         if (!live && !heic) return;
-        // A JPEG still already opens in any Windows viewer; a byte-for-byte
-        // -still.jpg would only double the disk use.
-        if (source.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
-            source.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))
+        string target, error;
+        if (StillCopy.TryCreate(path, out target, out error))
         {
-            return;
-        }
-
-        string target = Path.Combine(directory, stem + "-still.jpg");
-        // The still and the movie of one Live Photo each start a worker; only
-        // one may write the target, or the loser's cleanup deletes the winner's.
-        lock (StillCopyTargets)
-        {
-            if (File.Exists(target) || !StillCopyTargets.Add(target)) return;
-        }
-        string error;
-        bool created;
-        try
-        {
-            created = StillCopy.TryCreate(source, target, out error);
-        }
-        finally
-        {
-            lock (StillCopyTargets) StillCopyTargets.Remove(target);
-        }
-        if (created)
-        {
-            LogLine("still copy: " + Path.GetFileName(target) + " from " + Path.GetFileName(source) +
+            LogLine("still copy: " + Path.GetFileName(target) + " from " + name +
                     (live ? " (live photo)" : " (heic)"));
         }
         else
         {
-            LogLine("still copy failed for " + Path.GetFileName(source) + ": " + error);
+            LogLine("still copy failed for " + name + ": " + error);
         }
     }
 
@@ -3912,9 +3862,11 @@ internal sealed class Settings
  * else is decoded through WIC (WPF's BitmapDecoder) and re-encoded. */
 internal static class StillCopy
 {
-    public static bool TryCreate(string source, string target, out string error)
+    public static bool TryCreate(string source, out string target, out string error)
     {
+        target = null;
         error = null;
+        string temporary = null;
         try
         {
             if (!File.Exists(source))
@@ -3923,25 +3875,53 @@ internal static class StillCopy
                 return false;
             }
             var decoder = System.Windows.Media.Imaging.BitmapDecoder.Create(
-                new Uri(source), System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                new Uri(source), System.Windows.Media.Imaging.BitmapCreateOptions.IgnoreImageCache,
                 System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
             var frame = decoder.Frames[0];
             var encoder = new System.Windows.Media.Imaging.JpegBitmapEncoder { QualityLevel = 92 };
             encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(frame));
-            using (FileStream stream = File.Create(target)) encoder.Save(stream);
-            return true;
+            string folder = Path.GetDirectoryName(source);
+            string stem = Path.GetFileNameWithoutExtension(source) + "-still";
+            string scratch = Path.Combine(folder, Path.GetRandomFileName());
+            using (var stream = new FileStream(scratch, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                temporary = scratch;
+                encoder.Save(stream);
+            }
+            // File.Move on the same volume publishes the complete file without
+            // overwriting a name claimed by another transfer in the meantime.
+            for (int i = 0; i < 10000; i++)
+            {
+                string suffix = i == 0 ? "" : "-" + i.ToString(CultureInfo.InvariantCulture);
+                string candidate = Path.Combine(folder, stem + suffix + ".jpg");
+                try
+                {
+                    File.Move(temporary, candidate);
+                    temporary = null;
+                    target = candidate;
+                    return true;
+                }
+                catch (IOException collision)
+                {
+                    int code = collision.HResult & 0xffff;
+                    if (code != 80 && code != 183 && !Directory.Exists(candidate)) throw;
+                }
+            }
+            throw new IOException("No free name for " + stem + ".jpg");
         }
         catch (Exception problem)
         {
             error = problem.Message;
-            try
-            {
-                if (File.Exists(target)) File.Delete(target);
-            }
-            catch (Exception)
-            {
-            }
             return false;
+        }
+        finally
+        {
+            if (temporary != null)
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 }

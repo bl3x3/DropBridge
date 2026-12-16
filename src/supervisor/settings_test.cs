@@ -8,6 +8,7 @@ using System.IO;
 
 internal static class SettingsTest
 {
+    [STAThread]
     public static int Main()
     {
         int failures = 0;
@@ -44,6 +45,31 @@ internal static class SettingsTest
             Check(ref failures, Settings.CleanFolder("") == "", "empty folder means default");
             Check(ref failures, Settings.CleanFolder(null) == null, "null folder rejected");
             Check(ref failures, Settings.CleanFolder("   ") == "", "blank folder means default");
+
+            Directory.CreateDirectory(custom);
+            string probe = Path.Combine(custom, ".dropbridge-write-test");
+            File.WriteAllText(probe, "keep");
+            var supervisor = new Supervisor(root, "offline", false);
+            string error;
+            Check(ref failures, supervisor.SetReceivedFolder(custom, out error), "writable folder: " + error);
+            Check(ref failures, File.Exists(probe) && File.ReadAllText(probe) == "keep" &&
+                Directory.GetFiles(custom).Length == 1, "probe preserves existing files and leaves no temp");
+
+            string picture = Path.Combine(custom, "照片.夏天.png");
+            using (var image = new System.Drawing.Bitmap(4, 4))
+                image.Save(picture, System.Drawing.Imaging.ImageFormat.Png);
+            string first = Path.Combine(custom, "照片.夏天-still.jpg");
+            string second = Path.Combine(custom, "照片.夏天-still-1.jpg");
+            File.WriteAllText(first, "first");
+            File.WriteAllText(second, "second");
+            string saved;
+            Check(ref failures, StillCopy.TryCreate(picture, out saved, out error), "JPEG: " + error);
+            Check(ref failures, saved == Path.Combine(custom, "照片.夏天-still-2.jpg") &&
+                File.Exists(saved) && new FileInfo(saved).Length > 0, "first unused JPEG number");
+            File.WriteAllText(picture, "bad image");
+            Check(ref failures, !StillCopy.TryCreate(picture, out saved, out error), "decode failure");
+            Check(ref failures, File.ReadAllText(first) == "first" && File.ReadAllText(second) == "second"
+                && Directory.GetFiles(custom).Length == 5, "no overwritten JPEG or abandoned temp");
 
             // Q51 workaround: refresh after a transfer defaults to on and is remembered,
             // without disturbing the other keys in the same file.

@@ -21,6 +21,7 @@ if (-not (Test-Path $Repo)) { throw "upstream tree missing: $Repo" }
 $patches = @(
     @{ Name = 'awdl-ipc-host.patch'; Repo = $Repo },
     @{ Name = 'airdrop-identity.patch'; Repo = $Repo },
+    @{ Name = 'airdrop-filenames.patch'; Repo = $Repo },
     @{ Name = 'owl-airbridge.patch'; Repo = (Join-Path $Repo 'upstream\owl') }
 )
 

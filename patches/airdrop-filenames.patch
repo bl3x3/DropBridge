@@ -1,0 +1,66 @@
+diff --git a/airdrop/transfer.py b/airdrop/transfer.py
+--- a/airdrop/transfer.py
++++ b/airdrop/transfer.py
+@@ -561,19 +561,37 @@
+     return pairs
+ 
+ 
++# Choose and claim the first member's name together across receiver threads.
++LIVE_NAME_LOCK = threading.Lock()
++
++
++def numbered_stem(stem, number, extension_units):
++    suffix = f'-{number}' if number else ''
++    room = MAX_NAME_UNITS - extension_units - len(suffix)
++    if room < 1:
++        raise ValueError('no room for a numbered file name')
++    # Windows limits each component in UTF-16 units. Never split a surrogate pair.
++    raw = stem.encode('utf-16-le')
++    if len(raw) > room * 2:
++        stem = raw[:room * 2].decode('utf-16-le', errors='ignore').rstrip('. ')
++        if not stem:
++            raise ValueError('no room for a file stem')
++    return stem + suffix
++
++
+ def free_number(dest, stem):
+     """The first number under which no file in dest has this stem, whatever
+     its extension; 0 stands for the bare stem."""
+     taken = {os.path.splitext(name)[0].casefold() for name in os.listdir(dest)}
+     for number in range(MAX_NAME_ATTEMPTS):
+-        if numbered(stem, number).casefold() not in taken:
++        if numbered_stem(stem, number, 5).casefold() not in taken:
+             return number
+     raise FileExistsError(stem)
+ 
+ 
+ def numbered(name, number):
+     stem, ext = os.path.splitext(name)
+-    return name if number == 0 else f'{stem}-{number}{ext}'
++    return numbered_stem(stem, number, len(ext.encode('utf-16-le')) // 2) + ext
+ 
+ 
+ def _extract(archive, dest, budget, created):
+@@ -596,13 +614,15 @@
+                 f'archive declares more than {budget.byte_limit} output bytes')
+         wanted = safe_name(entry.pathname, 'file')
+         if live_photo:
+-            # The still and the video share a stem, and keep sharing it when
+-            # an earlier file has taken the name of one of them.
+-            if live_photo not in live_photo_numbers:
+-                live_photo_numbers[live_photo] = free_number(
+-                    dest, os.path.splitext(wanted)[0])
+-            wanted = numbered(wanted, live_photo_numbers[live_photo])
+-        name, output = open_new(dest, wanted)
++            # Reserve room for both .HEIC and .MOV even when the movie arrives first.
++            stem, ext = os.path.splitext(wanted)
++            with LIVE_NAME_LOCK:
++                if live_photo not in live_photo_numbers:
++                    live_photo_numbers[live_photo] = free_number(dest, stem)
++                wanted = numbered_stem(stem, live_photo_numbers[live_photo], 5) + ext
++                name, output = open_new(dest, wanted)
++        else:
++            name, output = open_new(dest, wanted)
+         created.append(name)
+         with output:
+             sink = ExtractedFileWriter(output, budget, name, dest)
