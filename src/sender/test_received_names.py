@@ -3,7 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'upstream' / 'winawdl' / 'airdrop'))
 import cpio
@@ -53,6 +55,40 @@ class ReceivedNames(unittest.TestCase):
         for number in ('', '-1', '-2'):
             saved = self.receive(('album.pvt/a.b.HEIC', b'pic'), ('album.pvt/a.b.MOV', b'movie'))
             self.assertEqual(saved, [f'a.b{number}.HEIC', f'a.b{number}.MOV'])
+
+    def test_live_photo_reserves_partner_during_concurrent_upload(self):
+        original = transfer.mark_as_downloaded
+        for stem, first, second in [('pic', 'HEIC', 'MOV'), ('clip', 'MOV', 'HEIC')]:
+            with self.subTest(first=first):
+                ready = threading.Event()
+                proceed = threading.Event()
+                def pause(path):
+                    original(path)
+                    if Path(path).name == f'{stem}.{first}':
+                        ready.set()
+                        self.assertTrue(proceed.wait(5))
+                with mock.patch.object(transfer, 'mark_as_downloaded', side_effect=pause), \
+                        ThreadPoolExecutor(2) as pool:
+                    live = pool.submit(self.receive, (f'p.pvt/{stem}.{first}', b'first'),
+                                       (f'p.pvt/{stem}.{second}', b'partner'))
+                    try:
+                        self.assertTrue(ready.wait(3))
+                        ordinary = pool.submit(self.receive, (f'{stem}.{second}', b'ordinary'))
+                        self.assertEqual(ordinary.result(3), [f'{stem}-1.{second}'])
+                    finally:
+                        proceed.set()
+                    self.assertEqual(live.result(3), [f'{stem}.{first}', f'{stem}.{second}'])
+                self.assertEqual((self.dest / f'{stem}.{second}').read_bytes(), b'partner')
+                self.assertEqual((self.dest / f'{stem}-1.{second}').read_bytes(), b'ordinary')
+                self.assertFalse(transfer.LIVE_STEMS)
+
+    def test_live_photo_rollback_releases_reservation(self):
+        with mock.patch.object(transfer, 'mark_as_downloaded', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.receive(('p.pvt/x.HEIC', b'one'), ('p.pvt/x.MOV', b'two'))
+        self.assertFalse(list(self.dest.iterdir()))
+        self.assertFalse(transfer.LIVE_STEMS)
+        self.assertEqual(self.receive(('x.MOV', b'later')), ['x.MOV'])
 
     def test_long_name(self):
         result = transfer.numbered('图' * 249 + '🌸.jpg', 1)

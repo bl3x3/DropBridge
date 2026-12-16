@@ -1,0 +1,110 @@
+diff --git a/airdrop/transfer.py b/airdrop/transfer.py
+--- a/airdrop/transfer.py
++++ b/airdrop/transfer.py
+@@ -473,15 +473,22 @@
+     return (stem + ext) or fallback
+ 
+ 
+-def open_new(dest, name):
++def open_new(dest, name, *, paired=False):
+     """Create dest/name atomically without clobbering an existing file."""
+     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+     for i in range(MAX_NAME_ATTEMPTS):
+         cand = numbered(name, i)
+-        try:
+-            fd = os.open(os.path.join(dest, cand), flags, 0o644)
+-        except FileExistsError:
+-            continue
++        with LIVE_NAME_LOCK:
++            if not paired and live_key(dest, os.path.splitext(cand)[0]) in LIVE_STEMS:
++                continue
++            try:
++                fd = os.open(os.path.join(dest, cand), flags, 0o644)
++            except FileExistsError:
++                if paired:
++                    # A different program claimed the partner's name. Roll
++                    # back this archive rather than silently split the pair.
++                    raise
++                continue
+         return cand, os.fdopen(fd, 'wb')
+     raise FileExistsError(name)
+ 
+@@ -561,8 +568,13 @@
+     return pairs
+ 
+ 
+-# Choose and claim the first member's name together across receiver threads.
+-LIVE_NAME_LOCK = threading.Lock()
++# Hold the lock only while claiming names, never during file writes.
++LIVE_NAME_LOCK = threading.RLock()
++LIVE_STEMS = set()
++
++
++def live_key(dest, stem):
++    return os.path.normcase(os.path.abspath(dest)), stem.casefold()
+ 
+ 
+ def numbered_stem(stem, number, extension_units):
+@@ -584,7 +596,8 @@
+     its extension; 0 stands for the bare stem."""
+     taken = {os.path.splitext(name)[0].casefold() for name in os.listdir(dest)}
+     for number in range(MAX_NAME_ATTEMPTS):
+-        if numbered_stem(stem, number, 5).casefold() not in taken:
++        candidate = numbered_stem(stem, number, 5)
++        if candidate.casefold() not in taken and live_key(dest, candidate) not in LIVE_STEMS:
+             return number
+     raise FileExistsError(stem)
+ 
+@@ -594,9 +607,8 @@
+     return numbered_stem(stem, number, len(ext.encode('utf-16-le')) // 2) + ext
+ 
+ 
+-def _extract(archive, dest, budget, created):
++def _extract(archive, dest, budget, created, reserved):
+     written = []
+-    live_photo_numbers = {}
+     for entry in cpio.read_entries(archive):
+         budget.count_member()
+         logging.debug('archive member %r, %d bytes, %s', entry.pathname, entry.size,
+@@ -617,10 +629,11 @@
+             # Reserve room for both .HEIC and .MOV even when the movie arrives first.
+             stem, ext = os.path.splitext(wanted)
+             with LIVE_NAME_LOCK:
+-                if live_photo not in live_photo_numbers:
+-                    live_photo_numbers[live_photo] = free_number(dest, stem)
+-                wanted = numbered_stem(stem, live_photo_numbers[live_photo], 5) + ext
+-                name, output = open_new(dest, wanted)
++                if live_photo not in reserved:
++                    chosen = numbered_stem(stem, free_number(dest, stem), 5)
++                    reserved[live_photo] = chosen
++                    LIVE_STEMS.add(live_key(dest, chosen))
++                name, output = open_new(dest, reserved[live_photo] + ext, paired=True)
+         else:
+             name, output = open_new(dest, wanted)
+         created.append(name)
+@@ -636,6 +649,7 @@
+ def store_upload(raw, dest, tid, receive_budget):
+     """Decode and extract regular files, removing every output on failure."""
+     created = []
++    reserved = {}
+     try:
+         with tempfile.TemporaryFile(dir=dest) as archive:
+             raw.seek(0)
+@@ -648,12 +662,16 @@
+             archive.seek(0)
+             logging.info('upload %s: decoded to %d bytes', tid, decoded)
+             return _extract(archive, dest,
+-                            ExtractionBudget(receive_budget.byte_limit), created)
++                            ExtractionBudget(receive_budget.byte_limit), created, reserved)
+     except Exception:
+         for name in reversed(created):
+             with contextlib.suppress(FileNotFoundError):
+                 os.unlink(os.path.join(dest, name))
+         raise
++    finally:
++        with LIVE_NAME_LOCK:
++            for stem in reserved.values():
++                LIVE_STEMS.discard(live_key(dest, stem))
+ 
+ 
+ def is_web_link(item):
