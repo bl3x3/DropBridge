@@ -27,6 +27,8 @@ class Events(io.StringIO):
         super().__init__()
         self.prompts = []
         self.uploads = queue.Queue()
+        self.waiting = queue.Queue()
+        self.pauses = queue.Queue()
         self.discovery = queue.Queue()
         self.commands = queue.Queue()
         self.choice = 'reject'
@@ -36,6 +38,10 @@ class Events(io.StringIO):
             event = json.loads(text)
             if event['event'] == 'uploads':
                 self.uploads.put(event)
+            if event['event'] == 'waiting':
+                self.waiting.put(event['count'])
+            if event['event'] == 'paused':
+                self.pauses.put(event['idle'])
             if event['event'] == 'mdns':
                 self.discovery.put(event['degraded'])
             if event['event'] == 'ask':
@@ -129,6 +135,46 @@ class AnnouncerTest(unittest.TestCase):
         self.ann.start()
         self.assertIs(self.ann.thread, worker)
         self.assertFalse(worker.is_alive())
+
+
+class IdentityTest(unittest.TestCase):
+    def test_wrong_key_reissues_receiver_certificate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = receiving.dropbridge_identity.ensure_pair
+            cert, key = map(Path, pair(tmp))
+            old = cert.read_bytes()
+            wrong_key = Path(pair(Path(tmp) / 'other')[1]).read_bytes()
+            key.write_bytes(wrong_key)
+            trust = Path(tmp) / 'trusted-devices.json'
+            trust.write_text('{}')
+            receiving.server_context(tmp)
+            self.assertEqual(key.read_bytes(), wrong_key)
+            repaired = cert.read_bytes()
+            self.assertNotEqual(repaired, old)
+            self.assertEqual(next(Path(tmp).glob('repair-*/' + cert.name)).read_bytes(), old)
+            receiving.server_context(tmp)
+            self.assertEqual(cert.read_bytes(), repaired)
+            self.assertEqual(trust.read_text(), '{}')
+            self.assertEqual(len(list(Path(tmp).glob('repair-*'))), 1)
+
+    def test_interrupted_repair_keeps_replacement_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = receiving.dropbridge_identity
+            cert, key = map(Path, local.ensure_pair(tmp))
+            key.write_bytes(b'incomplete')
+            publish = local._publish
+            def interrupt(path, data):
+                if path == cert:
+                    raise OSError('interrupted')
+                publish(path, data)
+            with mock.patch.object(local, '_publish', side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    receiving.server_context(tmp)
+            fresh = key.read_bytes()
+            self.assertNotEqual(fresh, b'incomplete')
+            self.assertEqual(next(Path(tmp).glob('repair-*/' + key.name)).read_bytes(), b'incomplete')
+            receiving.server_context(tmp)
+            self.assertEqual(key.read_bytes(), fresh)
 
 
 class ReceiveTest(unittest.TestCase):
@@ -241,6 +287,39 @@ class ReceiveTest(unittest.TestCase):
                     self.assertEqual((self.dest / name).read_bytes(), self.file.read_bytes())
             finally:
                 ann.stop()
+
+    def test_waiting_for_next_upload(self):
+        conn = self.connect()
+        for choice in ('trust', 'reject'):
+            self.assertEqual(self.ask(conn, choice), 200)
+            self.assertEqual(self.events.waiting.get(timeout=2), 1)
+            self.events.commands.put('\ufeffpause check')
+            self.assertFalse(self.events.pauses.get(timeout=2))
+            self.assertEqual(self.upload(conn), 200)
+            self.assertEqual(self.events.waiting.get(timeout=2), 0)
+            # The HTTP reply can arrive before the handler's finally block.
+            self.assertEqual(self.events.uploads.get(timeout=2)['active'], 1)
+            self.assertEqual(self.events.uploads.get(timeout=2)['active'], 0)
+        self.assertEqual(len(self.events.prompts), 1)
+        self.events.commands.put('pause restart')
+        self.assertTrue(self.events.pauses.get(timeout=2))
+        self.assertEqual(self.ask(conn, 'accept'), 503)
+        self.events.commands.put('resume restart')
+        self.assertEqual(self.ask(self.connect(), 'accept'), 200)
+
+    def test_waiting_expiry_and_disconnect(self):
+        conn = self.connect()
+        self.assertEqual(self.ask(conn, 'accept'), 200)
+        self.assertEqual(self.events.waiting.get(timeout=2), 1)
+        self.gate.UPLOAD_WINDOW = 0.25
+        late = self.connect()
+        self.assertEqual(self.ask(late, 'accept'), 200)
+        self.assertEqual(self.events.waiting.get(timeout=2), 2)
+        self.assertEqual(self.events.waiting.get(timeout=2), 1)
+        self.assert_refused(late)
+        conn.close()
+        self.assertEqual(self.events.waiting.get(timeout=2), 0)
+        self.assertFalse(self.gate.waiting)
 
     def test_interrupted_body(self):
         conn = self.connect()
@@ -366,8 +445,9 @@ class ProcessTest(unittest.TestCase):
                     response = conn.getresponse()
                     self.assertEqual(response.status, 200)
                     response.read()
-                    if not first:
-                        self.assertTrue(messages.empty(), 'trusted key prompted after restart')
+                    if first:
+                        self.assertEqual(json.loads(messages.get(timeout=3))['event'], 'closed')
+                    self.assertEqual(json.loads(messages.get(timeout=3)), {'event': 'waiting', 'count': 1})
                 finally:
                     conn.close()
                     proc.terminate()

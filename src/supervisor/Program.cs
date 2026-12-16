@@ -236,6 +236,7 @@ internal sealed class Child
     private readonly Action<string> _lineSeen;
     public Action<string> ProtocolOutput;
     private Process _process;
+    private readonly object _inputLock = new object();
     private long _lastOutputAwake = AwakeClock.Milliseconds;
     private volatile bool _sawOutput;
 
@@ -338,8 +339,11 @@ internal sealed class Child
         try
         {
             if (_process == null || _process.HasExited) return false;
-            _process.StandardInput.WriteLine(line);
-            _process.StandardInput.Flush();
+            lock (_inputLock)
+            {
+                _process.StandardInput.WriteLine(line);
+                _process.StandardInput.Flush();
+            }
             return true;
         }
         catch (Exception)
@@ -420,17 +424,43 @@ internal sealed class Child
 internal sealed class ReceiveActivity
 {
     private readonly object _gate = new object();
-    private int _active;
+    private int _active, _waiting;
+    private string _pauseId;
+    private bool _paused;
     private bool _stalled;
     private volatile bool _discoveryDegraded;
     private DateTime _last, _ended;
 
     public bool Busy { get { lock (_gate) return _active > 0; } }
+    public bool Protected { get { lock (_gate) return _active > 0 || _waiting > 0; } }
     public bool DiscoveryDegraded { get { return _discoveryDegraded; } }
 
     public void Touch(DateTime now)
     {
         lock (_gate) if (now > _last) _last = now;
+    }
+
+    // Called only on a worker. The receiver checks for new requests and
+    // closes admission under the same lock before acknowledging a restart.
+    public Action Pause(Func<string, bool> send)
+    {
+        string id = Guid.NewGuid().ToString("N");
+        lock (_gate)
+        {
+            if (Protected || _pauseId != null) return null;
+            _pauseId = id;
+            _paused = false;
+        }
+        bool sent = send("pause " + id);
+        Action resume = delegate { send("resume " + id); };
+        lock (_gate)
+        {
+            if (sent && _pauseId == id) Monitor.Wait(_gate, 2000);
+            _pauseId = null;
+            if (_paused && !Protected) return resume;
+        }
+        if (sent) resume(); // Also undo an acknowledgement that arrived late.
+        return null;
     }
 
     public bool Read(string line, DateTime now)
@@ -439,10 +469,13 @@ internal sealed class ReceiveActivity
         {
             lock (_gate)
             {
-                _active = 0;
+                _active = _waiting = 0;
+                _pauseId = null;
+                _paused = false;
+                Monitor.PulseAll(_gate);
                 _stalled = false;
                 _discoveryDegraded = false;
-                _ended = DateTime.MinValue;
+                _last = _ended = DateTime.MinValue;
             }
             return false; // EOF also closes any pending approval dialog.
         }
@@ -450,6 +483,29 @@ internal sealed class ReceiveActivity
         if (message == null) return false;
         string kind = SendText.Text(message, "event");
         object value;
+        if (kind == "paused")
+        {
+            lock (_gate)
+            {
+                if (_pauseId != null && SendText.Text(message, "id") == _pauseId)
+                {
+                    _paused = message.TryGetValue("idle", out value) && object.Equals(value, true);
+                    _pauseId = null;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+            return true;
+        }
+        if (kind == "waiting")
+        {
+            lock (_gate)
+            {
+                if (message.TryGetValue("count", out value) && value is int && (int)value >= 0)
+                    _waiting = (int)value;
+                if (now > _last) _last = now;
+            }
+            return true;
+        }
         if (kind == "mdns")
         {
             if (message.TryGetValue("degraded", out value) && value is bool)
@@ -482,7 +538,7 @@ internal sealed class ReceiveActivity
     {
         lock (_gate)
         {
-            if (_active > 0 || ready == DateTime.MinValue || _ended <= ready) return -1;
+            if (Protected || ready == DateTime.MinValue || _ended <= ready) return -1;
             return (now - _last).TotalSeconds;
         }
     }
@@ -553,7 +609,12 @@ internal sealed class Supervisor
     // launch further children after the tray has begun to exit.
     private bool _shutdown;
     public readonly Settings Prefs;
-    private string _received;
+    private volatile string _received;
+    private volatile string _pendingFolder;
+    private volatile string _activeName;
+    public bool SettingsPending { get { return _pendingFolder != null || _activeName != Prefs.DeviceName; } }
+    public string ActiveName { get { return _activeName; } }
+    public string RequestedFolder { get { return _pendingFolder ?? _received; } }
     public volatile bool Running;
     public string LastError = "";
 
@@ -577,6 +638,7 @@ internal sealed class Supervisor
             : Path.GetFullPath(dataDirectory);
         _log = new LogSink(Path.Combine(_data, "logs", sessionStamp), prepareDirectories);
         Prefs = Settings.Load(_data);
+        _activeName = Prefs.DeviceName;
         // Q65: the user may point the received files somewhere else; empty means
         // the portable default inside the package.
         _received = string.IsNullOrWhiteSpace(Prefs.ReceivedFolder)
@@ -655,23 +717,9 @@ internal sealed class Supervisor
             error = "无法写入：" + problem.Message;
             return false;
         }
-        _received = target;
-        UnavailableReceivedFolder = null;
         Prefs.SetReceivedFolder(clean);
-        bool running = HasChild("receiver");
-        if (!running)
-        {
-            Log("received folder -> " + target + " (receiver not running yet)");
-            return true;
-        }
-        string restartError;
-        if (!RestartReceiver(out restartError))
-        {
-            error = "设置已保存，但接收端重启失败：" + restartError;
-            Log("received folder -> " + target + " (receiver restart failed: " + restartError + ")");
-            return true;
-        }
-        Log("received folder -> " + target + " (receiver restarted)");
+        _pendingFolder = target;
+        ApplyReceiverSettings(out error);
         return true;
     }
 
@@ -880,6 +928,7 @@ internal sealed class Supervisor
                  {
                      RadioPath(), BridgePath(), NetdPath(), AwdldPath(),
                      ReceiverPath(), Path.Combine(_backend, "airdrop", "receiver.py"),
+                     Path.Combine(_backend, "airdrop", "dropbridge_identity.py"),
                      Path.Combine(_backend, "python", "Lib", "site-packages", "OpenSSL", "SSL.py"),
                      Path.Combine(_backend, "python", "Lib", "site-packages", "typing_extensions.py"),
                      SendScriptPath(), PythonPath(),
@@ -951,7 +1000,7 @@ internal sealed class Supervisor
     public SendEngine NewSendEngine(Action<Dictionary<string, object>> handler)
     {
         return new SendEngine(PythonPath(), SendScriptPath(), Path.Combine(_data, "keys"),
-            Prefs.DeviceName, delegate(string line) { _log.Write("send", line); }, handler);
+            ActiveName, delegate(string line) { _log.Write("send", line); }, handler);
     }
 
     private string SendScriptPath() { return Path.Combine(_backend, "airdrop", "sending.py"); }
@@ -967,18 +1016,20 @@ internal sealed class Supervisor
 
     private Child NewReceiver()
     {
+        ActivateSettings();
+        string folder = ReceivedDirectory;
         var activity = new ReceiveActivity();
         _activity = activity;
         var child = new Child("receiver", PythonPath(),
             // "--name=value": a name that starts with "-" (e.g. "-PC") would
             // otherwise be read by argparse as an option and stop the receiver.
-            "-u " + QuoteArgument(ReceiverPath()) + " --name=" + QuoteArgument(Prefs.DeviceName) +
+            "-u " + QuoteArgument(ReceiverPath()) + " --name=" + QuoteArgument(ActiveName) +
             " --listen 127.0.0.1" +
             " --mdns-address-file " + QuoteArgument(AddressFile()) +
-            " --outdir " + QuoteArgument(ReceivedDirectory) +
+            " --outdir " + QuoteArgument(folder) +
             " --keys " + QuoteArgument(Path.Combine(_data, "keys")),
             new Dictionary<string, string> { { "PYTHONUNBUFFERED", "1" } },
-            _root, "receiving as", _log, delegate(string line) { OnReceiverLine(activity, line); });
+            _root, "receiving as", _log, delegate(string line) { OnReceiverLine(activity, folder, line); });
         // Incoming names may span log lines. Only the dedicated JSON stream
         // can ask the user for a decision. Replies go to the originating process.
         child.ProtocolOutput = delegate(string line)
@@ -991,6 +1042,14 @@ internal sealed class Supervisor
     }
 
     private volatile ReceiveActivity _activity = new ReceiveActivity();
+    public Action PauseReceiver()
+    {
+        foreach (Child child in Snapshot())
+            if (child.Name == "receiver" && !child.HasExited)
+                return _activity.Pause(child.SendLine);
+        return delegate { };
+    }
+    public bool ReceiveProtected { get { return _activity.Protected; } }
     public bool Uploading { get { return _activity.Busy; } }
     public bool DiscoveryDegraded { get { return _activity.DiscoveryDegraded; } }
     public bool TakeStalled() { return _activity.TakeStalled(); }
@@ -1016,12 +1075,12 @@ internal sealed class Supervisor
         return name;
     }
 
-    private void OnReceiverLine(ReceiveActivity activity, string line)
+    private void OnReceiverLine(ReceiveActivity activity, string folder, string line)
     {
         string stored = StoredName(line);
         if (stored != null)
         {
-            string path = Path.Combine(ReceivedDirectory, stored);
+            string path = Path.Combine(folder, stored);
             Action<string> handler = FileStored;
             if (handler != null && File.Exists(path)) handler(path);
             return;
@@ -1062,16 +1121,42 @@ internal sealed class Supervisor
     /// </summary>
     public bool RenameReceiver(string name, out string error)
     {
-        error = null;
-        bool running = HasChild("receiver");
         Prefs.SetDeviceName(name);
-        if (!running)
+        return ApplyReceiverSettings(out error);
+    }
+
+    private void ActivateSettings()
+    {
+        if (_pendingFolder != null)
         {
-            error = "receiver is not running";
+            _received = _pendingFolder;
+            UnavailableReceivedFolder = null;
+            _pendingFolder = null;
+        }
+        _activeName = Prefs.DeviceName;
+    }
+
+    // All callers are serialized by the tray's start gate. Keep the old
+    // destination and sender name in use until admission is closed.
+    public bool ApplyReceiverSettings(out string error)
+    {
+        error = null;
+        if (!SettingsPending) return true;
+        if (ReceiveProtected) return false;
+        if (!HasChild("receiver"))
+        {
+            ActivateSettings();
+            return true;
+        }
+        Action resume = PauseReceiver();
+        if (resume == null) return false;
+        if (!RestartReceiver(out error))
+        {
+            resume();
+            error = "设置已保存，但接收端重启失败：" + error;
             return false;
         }
-        if (!RestartReceiver(out error)) return false;
-        Log("receiver restarted as " + name);
+        Log("receiver settings applied: " + ActiveName + " -> " + ReceivedDirectory);
         return true;
     }
 
@@ -2018,6 +2103,8 @@ internal sealed class TrayApp : ApplicationContext
     private ToolStripMenuItem _nameItem;
     private ToolStripMenuItem _stillCopyItem;
     private ToolStripMenuItem _folderItem;
+    private string _shownFolder;
+    private string _shownName;
     private ToolStripMenuItem _sendToItem;
     private SendWindow _sendWindow;
     private ReceiveDialog _incoming;
@@ -2037,7 +2124,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Send.Click += delegate { OpenSendWindow(null); };
         menu.Received.Click += delegate { OpenFolder(_supervisor.ReceivedDirectory); };
         _folderItem = menu.Folder;
-        TrayMenu.SetValue(_folderItem, "接收文件夹", _supervisor.ReceivedDirectory);
+        TrayMenu.SetValue(_folderItem, "接收文件夹", _shownFolder = _supervisor.ReceivedDirectory);
         _folderItem.Click += delegate { ChooseReceivedFolder(); };
         menu.ForgetTrusted.Click += delegate
         {
@@ -2051,7 +2138,7 @@ internal sealed class TrayApp : ApplicationContext
             Ui(delegate { OnReceiverEvent(child, line); });
         };
         _nameItem = menu.NameItem;
-        TrayMenu.SetValue(_nameItem, "设备名称", _prefs.DeviceName);
+        TrayMenu.SetValue(_nameItem, "设备名称", _shownName = _prefs.DeviceName);
         _nameItem.Click += delegate { RenameDevice(); };
 
         RepairMovedAutostart();
@@ -2140,9 +2227,10 @@ internal sealed class TrayApp : ApplicationContext
             CheckSilence();
             CheckChildren();
             CheckBeacon();
+            CheckReceiverSettings();
             CheckRefreshAfterTransfer();
             CheckCard();
-            if (_supervisor.Uploading || Sending) KeepAwake();
+            if (_supervisor.ReceiveProtected || Sending) KeepAwake();
         };
         _watchdog.Start();
 
@@ -2814,22 +2902,22 @@ internal sealed class TrayApp : ApplicationContext
             // A wide channel needs more signal and is more often in use by others.
             _supervisor.Log("transfer finished at a low link rate; restarting the radio" +
                             (_supervisor.NarrowBand() ? " at " + _supervisor.Width + " MHz" : ""));
-            RequestStart(false, true);
+            RequestStart(false, true, true);
             return;
         }
         if (!_supervisor.NobodyUsesTheLink && quiet < RefreshAnywaySeconds) return;
-        RequestLinkRefresh("transfer finished", false);
+        RequestLinkRefresh("transfer finished", false, true);
     }
 
     /* Replace everything but the radio (Supervisor.RestartLink, ~0.5 s). Falls
      * back to the full restart when the radio is gone or the link does not come
      * back. `announce` tells the user, who then asked for it. */
-    private void RequestLinkRefresh(string reason, bool announce)
+    private void RequestLinkRefresh(string reason, bool announce, bool afterTransfer = false)
     {
         if (_exiting) return;
         if (!_supervisor.RadioAlive)
         {
-            RequestStart(false, !announce);
+            RequestStart(false, !announce, afterTransfer);
             return;
         }
         if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0) return;
@@ -2842,7 +2930,15 @@ internal sealed class TrayApp : ApplicationContext
             Stopwatch took = Stopwatch.StartNew();
             try
             {
-                lock (_startGate) refreshed = _supervisor.RestartLink(out error);
+                lock (_startGate)
+                {
+                    if (afterTransfer && _supervisor.PauseReceiver() == null)
+                    {
+                        Ui(delegate { _status.Text = RunningText(); });
+                        return;
+                    }
+                    refreshed = _supervisor.RestartLink(out error);
+                }
             }
             catch (Exception problem)
             {
@@ -2895,13 +2991,48 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     /* Q65: pick another folder for received files. */
+    private void SyncReceiverSettings()
+    {
+        if (_shownName != _supervisor.ActiveName)
+        {
+            _shownName = _supervisor.ActiveName;
+            TrayMenu.SetValue(_nameItem, "设备名称", _shownName);
+            _icon.Text = _shownName;
+            if (_sendWindow != null) _sendWindow.UpdateDeviceName(_shownName);
+            AppIdentity.Ensure(_shownName);
+        }
+        if (_shownFolder != _supervisor.ReceivedDirectory)
+        {
+            _shownFolder = _supervisor.ReceivedDirectory;
+            TrayMenu.SetValue(_folderItem, "接收文件夹", _shownFolder);
+        }
+    }
+
+    private void CheckReceiverSettings()
+    {
+        if (_exiting || ChangeInProgress) return;
+        SyncReceiverSettings();
+        if (!_supervisor.SettingsPending || _supervisor.ReceiveProtected || _incoming != null) return;
+        RunReceiverChange(delegate
+        {
+            string error;
+            if (!_supervisor.ApplyReceiverSettings(out error) && error == null) return;
+            Ui(delegate
+            {
+                SyncReceiverSettings();
+                _icon.ShowBalloonTip(4000, _icon.Text, error ?? "新的接收设置已生效。",
+                    error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            });
+        });
+    }
+
     private void ChooseReceivedFolder()
     {
         using (var dialog = new FolderBrowserDialog
         {
             Description = "选择收到的文件保存到哪个文件夹",
             ShowNewFolderButton = true,
-            SelectedPath = _supervisor.ReceivedDirectory,
+            SelectedPath = _supervisor.RequestedFolder,
         })
         {
             if (dialog.ShowDialog() != DialogResult.OK) return;
@@ -2909,7 +3040,7 @@ internal sealed class TrayApp : ApplicationContext
             // Re-confirming the current folder is a no-op; restarting the
             // receiver for it would only cut off a transfer in progress. (After
             // a startup fallback the saved choice differs, so save it then.)
-            if (SameFolder(folder, _supervisor.ReceivedDirectory) &&
+            if (SameFolder(folder, _supervisor.RequestedFolder) &&
                 _supervisor.UnavailableReceivedFolder == null)
             {
                 return;
@@ -2929,8 +3060,7 @@ internal sealed class TrayApp : ApplicationContext
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                             return;
                         }
-                        // Saved: the setting is live even if the restart failed.
-                        TrayMenu.SetValue(_folderItem, "接收文件夹", _supervisor.ReceivedDirectory);
+                        SyncReceiverSettings();
                         if (error != null)
                         {
                             MessageBox.Show(error, "接收文件夹",
@@ -2938,6 +3068,7 @@ internal sealed class TrayApp : ApplicationContext
                             return;
                         }
                         _icon.ShowBalloonTip(4000, _icon.Text,
+                            _supervisor.SettingsPending ? "接收文件夹已保存，接收空闲后切换。" :
                             "接收文件夹已改为：" + _supervisor.ReceivedDirectory, ToolTipIcon.Info);
                     });
                 }))
@@ -3001,14 +3132,11 @@ internal sealed class TrayApp : ApplicationContext
                 bool live = _supervisor.RenameReceiver(name, out error);
                 Ui(delegate
                 {
-                    // RenameReceiver has already saved the name.
-                    TrayMenu.SetValue(_nameItem, "设备名称", name);
-                    _icon.Text = name;
-                    AppIdentity.Ensure(name);
+                    SyncReceiverSettings();
                     _supervisor.Log("device name " + current + " -> " + name +
                                     (live ? " (applied live)" : " (receiver restart needed: " + error + ")"));
                     _icon.ShowBalloonTip(4000, _icon.Text,
-                        live ? "接收端名称已改为：" + name : "名称已保存，接收端下次启动时生效。",
+                        live ? "设备名称已改为：" + name : (error ?? "名称已保存，接收空闲后切换。"),
                         ToolTipIcon.Info);
                 });
             }))
@@ -3161,7 +3289,7 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     // `quiet`: no balloon when it works, and none for the first failures.
-    private void RequestStart(bool automatic, bool quiet)
+    private void RequestStart(bool automatic, bool quiet, bool afterTransfer = false)
     {
         if (_exiting) return;
         if (Interlocked.CompareExchange(ref _starting, 1, 0) != 0)
@@ -3201,6 +3329,11 @@ internal sealed class TrayApp : ApplicationContext
                 if (_exiting) return;
                 lock (_startGate)
                 {
+                    if (afterTransfer && _supervisor.PauseReceiver() == null)
+                    {
+                        Ui(delegate { _status.Text = RunningText(); });
+                        return;
+                    }
                     attempted = true;
                     _supervisor.StopAll();
                     started = _supervisor.StartAll(180, out error);

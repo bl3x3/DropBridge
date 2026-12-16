@@ -206,6 +206,9 @@ internal static class WindowTest
         var status = (TextBlock)view.FindName("Status");
         Action<string> say = json => window.Heard(SendEngine.Parse(json.Replace('\'', '"')));
         Require((string)engine.Last["do"] == "look" && !send.IsEnabled, "discovery");
+        window.UpdateDeviceName("新的电脑");
+        Require((string)engine.Last["do"] == "name" && (string)engine.Last["name"] == "新的电脑",
+            "rename must reach the running sender");
         Render(window, "search");
         Click((Button)view.FindName("Instructions"));
         Render(window, "help");

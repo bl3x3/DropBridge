@@ -15,11 +15,9 @@ Events: ready, looking {on}, peer {id, name, model}, peer_gone {id},
 unwilling {count}, send {id, state, total, done, reason, detail} with the states
 asking, sending, finishing, sent, declined, refused, cancelled and failed."""
 import argparse
-import datetime
 import http.client
 import json
 import logging
-import os
 import socket
 import sys
 import time
@@ -31,6 +29,9 @@ for folder in (HERE, HERE.parents[1] / 'upstream' / 'winawdl' / 'airdrop'):
         sys.path.insert(0, str(folder))
         break
 
+if not (HERE / 'dropbridge_identity.py').is_file():
+    sys.path.insert(0, str(HERE.parent))
+import dropbridge_identity
 import engine  # noqa: E402
 import identity  # noqa: E402
 import mdns  # noqa: E402
@@ -42,53 +43,10 @@ MDNS_PORT = 15353
 PROXY_PORT = 8772
 ASK_PERIOD_SECONDS = 1.0
 LISTEN_SECONDS = 0.3
-VALID_DAYS = 365
-RENEW_DAYS = 30
 
 
 def sending_identity(keys_dir):
-    """The certificate this PC sends with, kept apart from the receiver's. It has
-    the form OpenSSL gives a plain self-signed one, the kind iPhones are known to
-    take while they are open to everyone; the receiver's calls itself a CA."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
-
-    folder = os.path.join(keys_dir, 'sending')
-    certificate = os.path.join(folder, identity.CERTIFICATE)
-    key = os.path.join(folder, identity.KEY)
-    now = datetime.datetime.now(datetime.timezone.utc)
-    try:
-        with open(certificate, 'rb') as source:
-            expires = x509.load_pem_x509_certificate(source.read()).not_valid_after_utc
-        if os.path.isfile(key) and expires - now > datetime.timedelta(days=RENEW_DAYS):
-            return certificate, key
-    except (OSError, ValueError):
-        pass
-    os.makedirs(folder, exist_ok=True)
-    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'AirDrop sender')])
-    public = private.public_key()
-    made = (x509.CertificateBuilder()
-            .subject_name(name).issuer_name(name).public_key(public)
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=VALID_DAYS))
-            .add_extension(x509.SubjectKeyIdentifier.from_public_key(public), critical=False)
-            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(public),
-                           critical=False)
-            .sign(private, hashes.SHA256()))
-    # The key first: a certificate without its key is made anew next time.
-    for path, data in (
-            (key, private.private_bytes(serialization.Encoding.PEM,
-                                        serialization.PrivateFormat.PKCS8,
-                                        serialization.NoEncryption())),
-            (certificate, made.public_bytes(serialization.Encoding.PEM))):
-        with open(path + '.tmp', 'wb') as out:
-            out.write(data)
-        os.replace(path + '.tmp', path)
-    return certificate, key
+    return dropbridge_identity.ensure_pair(keys_dir, sending=True)
 
 
 class ProxyConnection(http.client.HTTPConnection):
@@ -178,7 +136,7 @@ def serve(commands, events, args):
             if not line.strip():
                 continue
             try:
-                command = json.loads(line)
+                command = json.loads(line.lstrip('\ufeff'))
                 do = command.get('do')
             except (ValueError, AttributeError):
                 events.say('error', reason='a command is one JSON object a line')

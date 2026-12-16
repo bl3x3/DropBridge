@@ -63,6 +63,26 @@ internal static class LinkStateTest
         activity.Read(null, later.AddHours(2));
         Require(!activity.Busy && activity.QuietSeconds(ready, later.AddHours(3)) < 0, "EOF leaked transfer state");
         Console.WriteLine("PASS: overlapping uploads, rejection, stall, long transfer and EOF");
+        activity.Read(one, ready.AddSeconds(1));
+        activity.Read(end, ready.AddSeconds(4));
+        activity.Read("{\"event\":\"waiting\",\"count\":1}", ready.AddSeconds(7));
+        Require(!activity.Busy && activity.Protected, "waiting counted as bandwidth");
+        Require(activity.QuietSeconds(ready, ready.AddSeconds(19)) < 0, "12s gap allowed refresh");
+        Require(activity.Pause(delegate { throw new Exception("command during wait"); }) == null, "paused");
+        activity.Read("{\"event\":\"waiting\",\"count\":0}", ready.AddSeconds(37));
+        Require(activity.QuietSeconds(ready, ready.AddSeconds(40)) == 3, "expiry did not restart clock");
+        bool released = false;
+        Action resume = activity.Pause(delegate(string command) {
+            if (command.StartsWith("pause "))
+                activity.Read("{\"event\":\"paused\",\"idle\":true,\"id\":\"" + command.Substring(6) + "\"}", ready);
+            else released = command.StartsWith("resume ");
+            return true;
+        });
+        Require(resume != null, "idle acknowledgement lost");
+        resume();
+        Require(released, "admission did not resume");
+        activity.Read(null, ready);
+        Console.WriteLine("PASS: approval gap, expiry and idle handshake");
         const string down = "{\"event\":\"mdns\",\"degraded\":true}";
         const string up = "{\"event\":\"mdns\",\"degraded\":false}";
         activity.Read(one, ready);

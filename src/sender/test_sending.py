@@ -190,13 +190,15 @@ class SendingTest(unittest.TestCase):
         return path, data
 
     def test_two_files(self):
+        self.process.stdin.write('\ufeff')
         peer = self.found()
+        self.do(do='name', name='改名后的电脑')
         files = [self.file('照片 1.jpg', 3_000_000), self.file('b.txt', 10)]
         self.do(do='send', id='1', peer=peer, files=[path for path, _ in files])
         self.wait('send', id='1', state='asking')
         sent = self.wait('send', id='1', state='sent')
         self.assertEqual(sent['done'], sent['total'])
-        self.assertEqual(self.told['ask']['SenderComputerName'], '我的电脑')
+        self.assertEqual(self.told['ask']['SenderComputerName'], '改名后的电脑')
         for path, data in files:
             with open(os.path.join(self.told['folder'], os.path.basename(path)), 'rb') as got:
                 self.assertEqual(got.read(), data)
@@ -236,6 +238,21 @@ class SendingTest(unittest.TestCase):
         self.do(do='look', on=False)
         self.wait('peer_gone')
         self.wait('looking', on=False)
+
+    def test_sender_repairs_mismatch_without_rotating_valid_key(self):
+        with tempfile.TemporaryDirectory() as keys:
+            cert, key = map(Path, sending.sending_identity(keys))
+            old = cert.read_bytes()
+            other = Path(sending.sending_identity(Path(keys) / 'other')[1]).read_bytes()
+            key.write_bytes(other)
+            paths = sending.sending_identity(keys)
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(*paths)
+            self.assertEqual(key.read_bytes(), other)
+            self.assertNotEqual(cert.read_bytes(), old)
+            self.assertEqual(next(cert.parent.glob('repair-*/' + cert.name)).read_bytes(), old)
+            saved = cert.read_bytes()
+            sending.sending_identity(keys)
+            self.assertEqual(cert.read_bytes(), saved)
 
     def test_certificate_is_kept_and_renewed(self):
         with tempfile.TemporaryDirectory() as keys:

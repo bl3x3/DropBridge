@@ -21,7 +21,8 @@ if (-not (Test-Path $Repo)) { throw "upstream tree missing: $Repo" }
 $patches = @(
     @{ Name = 'awdl-ipc-host.patch'; Repo = $Repo },
     @{ Name = 'airdrop-identity.patch'; Repo = $Repo },
-    @{ Name = 'airdrop-filenames.patch'; Repo = $Repo },
+    @{ Name = 'airdrop-filenames.patch'; Repo = $Repo; FollowUp = 'airdrop-live-pairs.patch' },
+    @{ Name = 'airdrop-live-pairs.patch'; Repo = $Repo },
     @{ Name = 'owl-airbridge.patch'; Repo = (Join-Path $Repo 'upstream\owl') }
 )
 
@@ -40,6 +41,15 @@ foreach ($entry in $patches) {
     if (-not (Test-Path $target)) {
         Write-Host "skip $($entry.Name): no tree at $target"
         continue
+    }
+    # The pair reservation patch edits lines introduced by the filename
+    # patch. On repeat runs only the newer patch can be reverse-checked.
+    if ($entry.FollowUp) {
+        $later = Join-Path $root "patches\$($entry.FollowUp)"
+        if ((Invoke-Git @('-c', "safe.directory=$target", '-C', $target, 'apply', '--check', '-R', $later)) -eq 0) {
+            Write-Host "already applied: $($entry.Name) (with $($entry.FollowUp))"
+            continue
+        }
     }
 
     if ((Invoke-Git @('-c', "safe.directory=$target", '-C', $target, 'apply', '--check', $patch)) -eq 0) {
