@@ -55,6 +55,25 @@ internal static class SettingsTest
             Check(ref failures, File.Exists(probe) && File.ReadAllText(probe) == "keep" &&
                 Directory.GetFiles(custom).Length == 1, "probe preserves existing files and leaves no temp");
 
+            var activity = (ReceiveActivity)typeof(Supervisor).GetField("_activity",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(supervisor);
+            string oldName = supervisor.ActiveName;
+            string nextFolder = Path.Combine(root, "next");
+            activity.Read("{\"event\":\"waiting\",\"count\":1}", DateTime.UtcNow);
+            Check(ref failures, !supervisor.RenameReceiver("新名称", out error) && error == null &&
+                supervisor.ActiveName == oldName && supervisor.SettingsPending, "defer name while approved");
+            activity.Read("{\"event\":\"uploads\",\"active\":2}", DateTime.UtcNow);
+            activity.Read("{\"event\":\"waiting\",\"count\":0}", DateTime.UtcNow);
+            Check(ref failures, supervisor.SetReceivedFolder(nextFolder, out error) && error == null &&
+                supervisor.ReceivedDirectory == custom, "retain old folder during transfer");
+            activity.Read("{\"event\":\"uploads\",\"active\":1}", DateTime.UtcNow);
+            Check(ref failures, !supervisor.ApplyReceiverSettings(out error) && supervisor.SettingsPending,
+                "first completion must not activate new settings");
+            activity.Read("{\"event\":\"uploads\",\"active\":0}", DateTime.UtcNow);
+            Check(ref failures, supervisor.ApplyReceiverSettings(out error) && !supervisor.SettingsPending &&
+                supervisor.ActiveName == "新名称" && supervisor.ReceivedDirectory == nextFolder,
+                "apply settings together after last completion");
+
             string picture = Path.Combine(custom, "照片.夏天.png");
             using (var image = new System.Drawing.Bitmap(4, 4))
                 image.Save(picture, System.Drawing.Imaging.ImageFormat.Png);

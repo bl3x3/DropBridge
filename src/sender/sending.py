@@ -178,7 +178,7 @@ def serve(commands, events, args):
             if not line.strip():
                 continue
             try:
-                command = json.loads(line)
+                command = json.loads(line.lstrip('\ufeff'))
                 do = command.get('do')
             except (ValueError, AttributeError):
                 events.say('error', reason='a command is one JSON object a line')

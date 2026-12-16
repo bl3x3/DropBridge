@@ -245,7 +245,8 @@ class Approval(receiver.Reporter):
         try:
             for line in stream:
                 with self.condition:
-                    parts = line.strip().split()
+                    # A .NET redirected input stream can start with a UTF-8 BOM.
+                    parts = line.lstrip('\ufeff').strip().split()
                     if len(parts) == 2 and parts[0] == 'pause':
                         # Serialize the final idle check with admission. A new
                         # Ask may have arrived since the tray checked its clock.
@@ -444,6 +445,7 @@ def listen(settings, gate, announcer=None):
 
 
 def main():
+    sys.stdin.reconfigure(encoding='utf-8')
     settings = receiver.parse_args(sys.argv[1:])
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format='%(asctime)s %(levelname)s %(message)s')

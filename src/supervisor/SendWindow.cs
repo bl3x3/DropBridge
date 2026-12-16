@@ -318,6 +318,12 @@ internal sealed class SendWindow : BridgeWindow
 
     public bool Busy { get { return _sending != null; } }
 
+    public void UpdateDeviceName(string name)
+    {
+        if (_engine != null && !_closed)
+            _engine.Say(new Dictionary<string, object> { { "do", "name" }, { "name", name } });
+    }
+
     public SendWindow(Func<SendWindow, ISendEngine> start, Func<string> linkProblem, Action<string> log)
         : base("SendWindow.xaml", "DropBridge · 隔空投送", 572, 590, true)
     {

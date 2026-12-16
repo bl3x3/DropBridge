@@ -253,7 +253,7 @@ class ReceiveTest(unittest.TestCase):
         for choice in ('trust', 'reject'):
             self.assertEqual(self.ask(conn, choice), 200)
             self.assertEqual(self.events.waiting.get(timeout=2), 1)
-            self.events.commands.put('pause check')
+            self.events.commands.put('\ufeffpause check')
             self.assertFalse(self.events.pauses.get(timeout=2))
             self.assertEqual(self.upload(conn), 200)
             self.assertEqual(self.events.waiting.get(timeout=2), 0)

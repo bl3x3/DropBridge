@@ -190,13 +190,15 @@ class SendingTest(unittest.TestCase):
         return path, data
 
     def test_two_files(self):
+        self.process.stdin.write('\ufeff')
         peer = self.found()
+        self.do(do='name', name='改名后的电脑')
         files = [self.file('照片 1.jpg', 3_000_000), self.file('b.txt', 10)]
         self.do(do='send', id='1', peer=peer, files=[path for path, _ in files])
         self.wait('send', id='1', state='asking')
         sent = self.wait('send', id='1', state='sent')
         self.assertEqual(sent['done'], sent['total'])
-        self.assertEqual(self.told['ask']['SenderComputerName'], '我的电脑')
+        self.assertEqual(self.told['ask']['SenderComputerName'], '改名后的电脑')
         for path, data in files:
             with open(os.path.join(self.told['folder'], os.path.basename(path)), 'rb') as got:
                 self.assertEqual(got.read(), data)
