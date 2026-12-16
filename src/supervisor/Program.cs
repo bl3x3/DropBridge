@@ -1939,6 +1939,7 @@ internal sealed class TrayApp : ApplicationContext
     // upload that ended after this has not been followed by a refresh yet.
     private DateTime _chainReadyUtc = DateTime.MinValue;
     private const int RefreshQuietSeconds = 10;
+    private const int RefreshAnywaySeconds = 60;
     private ToolStripMenuItem _refreshItem;
     // Consecutive starts where the radio said nothing at all (stuck USB).
     private int _silentStarts;
@@ -2732,7 +2733,7 @@ internal sealed class TrayApp : ApplicationContext
         LogLine("refresh after transfer " + (_prefs.RefreshAfterTransfer ? "on" : "off"));
         _icon.ShowBalloonTip(3000, _icon.Text,
             _prefs.RefreshAfterTransfer
-                ? "已开启：传完后等对方离开或不再响应时，会在后台刷新一次连接"
+                ? "已开启：传完后等对方离开、不再响应或安静 1 分钟，会在后台刷新一次连接"
                 : "已关闭：传完后如果手机看不到本机，请手动点「刷新连接」",
             ToolTipIcon.Info);
     }
@@ -2742,9 +2743,10 @@ internal sealed class TrayApp : ApplicationContext
      * after every transfer. But the other side keeps the old address for some
      * seconds, and whoever sends again in that time waits for nothing (5 of 22
      * tries, 2026-12-16). So it waits until everybody has left, or until those in
-     * range do not follow us. It takes about half a second and says nothing; a
-     * transfer that ran at a degraded rate restarts the radio as well, at most
-     * every 10 minutes. */
+     * range do not follow us. Where other people's devices are always around,
+     * neither may ever happen: then a quiet minute is enough. It takes about half
+     * a second and says nothing; a transfer that ran at a degraded rate restarts
+     * the radio as well, at most every 10 minutes. */
     private void CheckRefreshAfterTransfer()
     {
         if (_exiting || !_supervisor.Running || ChangeInProgress) return;
@@ -2759,7 +2761,8 @@ internal sealed class TrayApp : ApplicationContext
         if (_supervisor.Uploading || Sending) return;
         DateTime last = _supervisor.TransferActivityUtc;
         if (last < ended) last = ended;
-        if ((DateTime.UtcNow - last).TotalSeconds < RefreshQuietSeconds) return;
+        double quiet = (DateTime.UtcNow - last).TotalSeconds;
+        if (quiet < RefreshQuietSeconds) return;
         bool resetRadio = _slowTransfer && (DateTime.UtcNow - _lastSlowResetUtc).TotalMinutes >= 10;
         _slowTransfer = false;
         if (resetRadio)
@@ -2771,7 +2774,7 @@ internal sealed class TrayApp : ApplicationContext
             RequestStart(false, true);
             return;
         }
-        if (!_supervisor.NobodyUsesTheLink) return;
+        if (!_supervisor.NobodyUsesTheLink && quiet < RefreshAnywaySeconds) return;
         RequestLinkRefresh("transfer finished", false);
     }
 
@@ -3868,7 +3871,7 @@ internal sealed class Settings
                 text.AppendLine("# beacon: 是否周期性发蓝牙 beacon 帮 iPhone 发现本机");
                 text.AppendLine("# stillCopy: 收到的实况图/HEIC 是否自动生成一份单图 JPG 副本");
                 text.AppendLine("# receivedFolder: 接收文件保存到哪个目录（留空 = 包内 data\\received）");
-                text.AppendLine("# refreshAfterTransfer: 传完后，等对方离开或不再响应时自动刷新连接，避免手机传一次后看不到本机");
+                text.AppendLine("# refreshAfterTransfer: 传完后，等对方离开、不再响应或安静 1 分钟后自动刷新连接，避免手机传一次后看不到本机");
                 text.AppendLine("deviceName=" + DeviceName);
                 text.AppendLine("beacon=" + (Beacon ? "true" : "false"));
                 text.AppendLine("stillCopy=" + (StillCopy ? "true" : "false"));
